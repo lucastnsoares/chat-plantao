@@ -1,0 +1,14 @@
+{
+  "name": "chat-plantao",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "firebase emulators:exec --only firestore,storage --project demo-chat-plantao 'node --test tests/rules.test.js'",
+    "dev": "firebase emulators:start --only auth,firestore,storage,hosting,functions --project chat-plantao-tjmg",
+    "deploy": "firebase deploy"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^6.0.0",
+    "firebase": "^13.0.0"
+  }
+}

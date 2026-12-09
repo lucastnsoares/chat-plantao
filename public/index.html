@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Comunicação e acompanhamento de solicitações durante o plantão.">
+  <title>Chat Plantão</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%23C41E3A'/%3E%3Cpath d='M6 7h12v8H9l-3 3z' fill='white'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Material+Icons+Outlined&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <nav class="topbar" aria-label="Barra principal">
+    <span class="brand">
+      <span class="material-icons-outlined">balance</span>
+      <span>SIG · Plantão</span>
+    </span>
+    <div class="topnav" id="topnav" role="tablist" aria-label="Seções" hidden>
+      <button type="button" role="tab" data-action="tab" data-tab="regionais"><span class="material-icons-outlined">map</span><span class="nav-label">Regionais</span></button>
+      <button type="button" role="tab" data-action="tab" data-tab="triagem"><span class="material-icons-outlined">help_center</span><span class="nav-label">Sem regional</span><b class="nav-badge" id="badge-triagem" hidden></b></button>
+      <button type="button" role="tab" data-action="tab" data-tab="meus"><span class="material-icons-outlined">assignment_ind</span><span class="nav-label">Meus</span><b class="nav-badge" id="badge-meus" hidden></b></button>
+      <button type="button" role="tab" data-action="tab" data-tab="pesquisa"><span class="material-icons-outlined">travel_explore</span><span class="nav-label">Pesquisa</span></button>
+      <button type="button" role="tab" data-action="tab" data-tab="chats"><span class="material-icons-outlined">forum</span><span class="nav-label">Chat</span><b class="nav-badge" id="badge-chat" hidden></b></button>
+      <button type="button" role="tab" data-action="tab" data-tab="admin" id="tab-admin" hidden><span class="material-icons-outlined">admin_panel_settings</span><span class="nav-label">Gerência</span><b class="nav-badge" id="badge-admin" hidden></b></button>
+    </div>
+    <div class="topbar-actions">
+      <span class="session-pill" id="user-pill" hidden></span>
+      <button type="button" class="topbar-icon" data-action="toggle-theme" aria-label="Alternar tema" title="Alternar tema">
+        <span class="material-icons-outlined" data-theme-icon>dark_mode</span>
+      </button>
+      <button type="button" class="topbar-icon" data-action="logout" id="logout-btn" aria-label="Sair" title="Sair" hidden>
+        <span class="material-icons-outlined">logout</span>
+      </button>
+    </div>
+  </nav>
+
+  <!-- Telas fora do app: carregando / login / aguardando aprovação -->
+  <main id="gate" class="gate">
+    <div class="gate-card" id="gate-card">
+      <span class="brand-mark"><span class="material-icons-outlined">hourglass_top</span></span>
+      <p>Carregando…</p>
+    </div>
+  </main>
+
+  <main id="chat-app" class="page-shell" hidden>
+    <header class="page-heading">
+      <div>
+        <span class="section-label"><span class="material-icons-outlined">lock</span> Comunicação do plantão</span>
+        <h1>Chat do Plantão</h1>
+        <p>Pedidos que chegam por e-mail caem na regional da comarca ou em “Sem regional”. Entre em qualquer regional, pegue um pedido, resolva e conclua. Os seus ficam em “Meus”.</p>
+      </div>
+      <div class="page-stats" aria-label="Resumo">
+        <button type="button" class="page-stat" data-action="tab" data-tab="meus" id="stat-open-btn">
+          <span class="stat-icon material-icons-outlined">inbox</span>
+          <span><strong id="stat-open">0</strong><small id="stat-open-label">com você</small></span>
+        </button>
+        <div class="page-stat page-stat-accent">
+          <span class="stat-icon material-icons-outlined">mark_chat_unread</span>
+          <span><strong id="stat-unread">0</strong><small>não lidas</small></span>
+        </div>
+      </div>
+    </header>
+
+    <section class="chat-layout" aria-label="Chat">
+      <aside class="chat-sidebar" aria-label="Conversas">
+        <header class="sidebar-header">
+          <span class="brand-mark"><span class="material-icons-outlined">chat_bubble</span></span>
+          <span class="sidebar-title"><strong id="sidebar-title">Mensagens</strong><small id="sidebar-sub">Plantão judicial</small></span>
+          <button type="button" class="icon-primary" data-action="new-conversation" id="new-conv-btn" aria-label="Nova conversa" title="Nova conversa">
+            <span class="material-icons-outlined">add</span>
+          </button>
+        </header>
+
+        <label class="search-control">
+          <span class="material-icons-outlined">search</span>
+          <input id="conversation-search" type="search" placeholder="Buscar conversas" autocomplete="off">
+        </label>
+
+        <div class="chat-tabs" id="sidebar-tabs" role="tablist" aria-label="Chat">
+          <button type="button" class="active" role="tab" data-action="tab" data-tab="chats">
+            <span class="material-icons-outlined">forum</span> Conversas
+          </button>
+          <button type="button" role="tab" data-action="tab" data-tab="tasks">
+            <span class="material-icons-outlined">assignment</span> Tarefas
+          </button>
+        </div>
+
+        <div id="conversation-list" class="conversation-list" aria-live="polite"></div>
+      </aside>
+
+      <section id="chat-main" class="chat-main" aria-live="polite"></section>
+    </section>
+  </main>
+
+  <!-- Formulário de nova solicitação -->
+  <dialog id="task-dialog" class="dialog">
+    <form id="task-form" method="dialog">
+      <header class="view-heading">
+        <span class="brand-mark"><span class="material-icons-outlined">post_add</span></span>
+        <div><span class="section-label">Nova solicitação</span><h2>Pedir providência em processo</h2><p>Vira um card na conversa, com status, responsável e observações.</p></div>
+      </header>
+      <label class="form-field"><span>Número do processo *</span>
+        <input name="processo" required maxlength="40" placeholder="0000000-00.0000.8.13.0000" autocomplete="off"></label>
+      <label class="form-field"><span>O que precisa ser feito *</span>
+        <input name="tipo" required maxlength="120" list="task-types" placeholder="Ex.: Juntar atestado de pena" autocomplete="off"></label>
+      <datalist id="task-types">
+        <option value="Juntar atestado de pena">
+        <option value="Juntar documento">
+        <option value="Expedir alvará de soltura">
+        <option value="Expedir mandado">
+        <option value="Expedir ofício">
+        <option value="Cálculo de pena">
+        <option value="Intimar partes">
+        <option value="Abrir vista ao MP">
+        <option value="Fazer conclusão ao juiz">
+        <option value="Certificar nos autos">
+      </datalist>
+      <label class="form-field"><span>Detalhes</span>
+        <textarea name="descricao" rows="3" maxlength="2000" placeholder="Informações para quem for executar"></textarea></label>
+      <div class="form-row">
+        <label class="form-field"><span>Responsável</span><select name="assignee" id="task-assignee"></select></label>
+        <label class="form-field"><span>Prioridade</span>
+          <select name="prioridade"><option value="normal">Normal</option><option value="urgente">Urgente</option></select></label>
+      </div>
+      <footer class="dialog-actions">
+        <button type="button" class="btn-secondary" data-action="close-dialog">Cancelar</button>
+        <button type="submit" class="btn-primary"><span class="material-icons-outlined">send</span> Enviar solicitação</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Atribuir regional (gerência/subgerência) -->
+  <dialog id="classify-dialog" class="dialog">
+    <form id="classify-form" method="dialog">
+      <header class="view-heading">
+        <span class="brand-mark"><span class="material-icons-outlined">place</span></span>
+        <div><span class="section-label">Classificação</span><h2>Atribuir regional</h2><p id="classify-sub"></p></div>
+      </header>
+      <label class="form-field"><span>Regional *</span><select name="fila" id="classify-fila" required></select></label>
+      <label class="form-field"><span>Comarca *</span><select name="comarca" id="classify-comarca" required></select></label>
+      <label class="form-field"><span>Regime *</span>
+        <select name="regime" required>
+          <option value="" disabled selected>Escolha o regime…</option>
+          <option value="aberto">Aberto</option>
+          <option value="fechado">Fechado / semiaberto</option>
+          <option value="nao-sei">Não sei (o SEEU abre no fechado)</option>
+        </select></label>
+      <footer class="dialog-actions">
+        <button type="button" class="btn-secondary" data-action="close-dialog">Cancelar</button>
+        <button type="submit" class="btn-primary"><span class="material-icons-outlined">check</span> Confirmar</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Observação / conclusão de solicitação -->
+  <dialog id="note-dialog" class="dialog">
+    <form id="note-form" method="dialog">
+      <header class="view-heading">
+        <span class="brand-mark"><span class="material-icons-outlined" id="note-icon">sticky_note_2</span></span>
+        <div><span class="section-label" id="note-label">Solicitação</span><h2 id="note-title">Adicionar observação</h2><p id="note-sub"></p></div>
+      </header>
+      <label class="form-field"><span id="note-field-label">Observação</span>
+        <textarea name="text" rows="3" maxlength="1000"></textarea></label>
+      <footer class="dialog-actions">
+        <button type="button" class="btn-secondary" data-action="close-dialog">Cancelar</button>
+        <button type="submit" class="btn-primary" id="note-submit">Salvar</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

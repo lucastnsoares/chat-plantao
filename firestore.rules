@@ -1,0 +1,127 @@
+rules_version = '2';
+
+// Chat Plantão — só usuários aprovados pela gerência leem/escrevem.
+// Conversas: 'geral' (todos aprovados) ou direta com id "<uidA>_<uidB>" (uids ordenados).
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function meDoc() { return get(/databases/$(database)/documents/users/$(request.auth.uid)); }
+    function approved() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && meDoc().data.status == 'aprovado';
+    }
+    function isGerencia() { return approved() && meDoc().data.role == 'gerencia'; }
+    // E-mails pré-aprovados como gerência (mantenha igual a PRE_APPROVED em public/app.js).
+    function isBootstrap() {
+      return request.auth.token.email in ['gabriel.souza.biagini@tjmg.jus.br', 'paula.cottini@tjmg.jus.br']
+        && request.auth.token.email_verified == true;
+    }
+    function isDirectId(chatId) {
+      return chatId.split('_').size() == 2 && request.auth.uid in chatId.split('_');
+    }
+    function canChat(chatId) { return approved() && (chatId == 'geral' || isDirectId(chatId)); }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    // Filas das regionais (functions/filas.json) + 'triagem' (sem classificação).
+    function validFila(n) {
+      return n in ['triagem', 'I.1', 'I.2', 'II.1', 'II.2', 'III.1', 'III.2', 'IV.1', 'IV.2',
+                   'V.1', 'V.2', 'VI.1', 'VI.2', 'VII.1', 'VII.2', 'VIII.1', 'VIII.2'];
+    }
+    // Gerência e subgerência classificam (movem) pedidos entre filas.
+    function canClassify() { return approved() && meDoc().data.role in ['gerencia', 'subgerencia']; }
+
+    match /users/{uid} {
+      allow read: if signedIn() && (uid == request.auth.uid || approved());
+
+      allow create: if signedIn() && uid == request.auth.uid
+        && request.resource.data.keys().hasOnly(['name', 'email', 'photo', 'role', 'status', 'createdAt', 'marcador'])
+        && (!('marcador' in request.resource.data) || isBootstrap())
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.name is string && request.resource.data.name.size() <= 120
+        && request.resource.data.createdAt == request.time
+        && (isBootstrap()
+            ? (request.resource.data.role == 'gerencia' && request.resource.data.status == 'aprovado')
+            : (request.resource.data.role == 'servidor' && request.resource.data.status == 'pendente'));
+
+      // Próprio usuário: nome/foto/lastRead. Gerência: cargo/status de outros e o marcador do Gmail de todos.
+      allow update: if (signedIn() && uid == request.auth.uid
+            && changed().hasOnly(['name', 'photo', 'lastRead']))
+        || (isGerencia() && changed().hasOnly(['marcador'])
+            && request.resource.data.marcador is string && request.resource.data.marcador.size() <= 60)
+        || (isGerencia() && uid != request.auth.uid
+            && changed().hasOnly(['role', 'status', 'marcador'])
+            && request.resource.data.role in ['servidor', 'subgerencia', 'gerencia']
+            && request.resource.data.status in ['pendente', 'aprovado', 'recusado']
+            && (!changed().hasAny(['marcador']) || request.resource.data.marcador.size() <= 60));
+
+      allow delete: if false;
+    }
+
+    match /chats/{chatId} {
+      // resource == null: permite "ouvir" a conversa antes da 1ª mensagem.
+      allow read: if approved()
+        && (resource == null || resource.data.type == 'geral' || request.auth.uid in resource.data.members);
+
+      allow create, update: if canChat(chatId)
+        && request.resource.data.keys().hasOnly(['type', 'members', 'lastAt', 'lastText', 'lastAuthorId', 'lastAuthorName'])
+        && request.resource.data.lastAuthorId == request.auth.uid
+        && request.resource.data.lastAt == request.time
+        && (chatId == 'geral'
+            ? request.resource.data.type == 'geral'
+            : (request.resource.data.type == 'direct' && request.resource.data.members == chatId.split('_')));
+
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow read: if canChat(chatId);
+        // Mensagens são imutáveis (registro do plantão).
+        allow create: if canChat(chatId)
+          && request.resource.data.authorId == request.auth.uid
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.kind in ['text', 'file', 'task', 'system']
+          && request.resource.data.text is string && request.resource.data.text.size() <= 4000;
+        allow update, delete: if false;
+      }
+    }
+
+    // Solicitações do chat e pedidos vindos do e-mail (origem 'email', criados só pela Cloud Function).
+    match /tasks/{taskId} {
+      function canSee(data) {
+        return approved() && (data.get('origem', '') == 'email'
+          || data.chatId == 'geral' || request.auth.uid in data.members);
+      }
+
+      allow read: if canSee(resource.data);
+
+      allow create: if canChat(request.resource.data.chatId)
+        && !('origem' in request.resource.data)
+        && request.resource.data.requesterId == request.auth.uid
+        && request.resource.data.status == 'pendente'
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.processo is string && request.resource.data.processo.size() > 0
+        && request.resource.data.processo.size() <= 40
+        && request.resource.data.descricao is string && request.resource.data.descricao.size() <= 2000
+        && request.resource.data.members == (request.resource.data.chatId == 'geral'
+              ? [] : request.resource.data.chatId.split('_'));
+
+      // Pedido original (processo, tipo, descrição, solicitante, conversa) é imutável.
+      // Só gerência/subgerência classifica (regional + comarca); o regime qualquer um informa ao abrir no SEEU.
+      // Só conclui quem assumiu o pedido (status em andamento).
+      allow update: if canSee(resource.data)
+        && changed().hasOnly(['status', 'assigneeId', 'assigneeName', 'notes', 'history', 'updatedAt', 'nucleo', 'comarca', 'regime'])
+        && (!changed().hasAny(['nucleo', 'comarca'])
+            || (canClassify() && validFila(request.resource.data.nucleo)
+                && request.resource.data.comarca is string && request.resource.data.comarca.size() <= 100))
+        && (!changed().hasAny(['regime']) || request.resource.data.regime in ['aberto', 'fechado', null])
+        && (request.resource.data.status != 'concluida' || resource.data.status == 'concluida'
+            || (resource.data.status == 'andamento' && resource.data.assigneeId == request.auth.uid))
+        && request.resource.data.status in ['pendente', 'andamento', 'concluida', 'cancelada']
+        && request.resource.data.notes.size() >= resource.data.notes.size()
+        && request.resource.data.history.size() > resource.data.history.size()
+        && request.resource.data.updatedAt == request.time;
+
+      allow delete: if false;
+    }
+  }
+}

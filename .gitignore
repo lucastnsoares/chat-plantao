@@ -1,0 +1,16 @@
+node_modules/
+.firebase/
+*-debug.log
+.secret.local
+firestore-debug.log
+apps-script/SEGREDO.txt
+*.log
+.env*
+!.env.example
+.remember/
+.claude/
+.playwright-mcp/
+.DS_Store
+*.zip
+*.pem
+SEGREDO*

@@ -1,0 +1,27 @@
+rules_version = '2';
+
+// Arquivos ficam em chats/<chatId>/<arquivo>; mesmas regras de acesso das conversas.
+service firebase.storage {
+  match /b/{bucket}/o {
+    function approved() {
+      return request.auth != null
+        && firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.status == 'aprovado';
+    }
+    function canChat(chatId) {
+      return approved() && (chatId == 'geral'
+        || (chatId.split('_').size() == 2 && request.auth.uid in chatId.split('_')));
+    }
+
+    match /chats/{chatId}/{fileName} {
+      allow read: if canChat(chatId);
+      allow create: if canChat(chatId) && resource == null && request.resource.size < 25 * 1024 * 1024;
+      allow update, delete: if false;
+    }
+
+    // Anexos dos pedidos por e-mail: gravados só pela Cloud Function.
+    match /pedidos/{pedidoId}/{fileName} {
+      allow read: if approved();
+      allow write: if false;
+    }
+  }
+}
