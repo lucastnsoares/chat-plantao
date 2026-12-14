@@ -176,7 +176,7 @@
     <form id="auto-assign-form" method="dialog">
       <header class="view-heading">
         <span class="brand-mark"><span class="material-icons-outlined">balance</span></span>
-        <div><span class="section-label">Distribuição equitativa</span><h2>Designação automática</h2><p id="auto-assign-sub"></p></div>
+        <div><span class="section-label">Distribuição equitativa</span><h2 id="auto-assign-title">Designação automática</h2><p id="auto-assign-sub"></p></div>
       </header>
       <label class="form-field auto-assign-criterion"><span>Critério de distribuição</span>
         <select id="auto-assign-strategy">
@@ -217,7 +217,7 @@
     <form id="archive-form" method="dialog">
       <header class="view-heading">
         <span class="brand-mark"><span class="material-icons-outlined">archive</span></span>
-        <div><span class="section-label">Gerência · Arquivamento</span><h2>Arquivar demanda</h2><p id="archive-sub"></p></div>
+        <div><span class="section-label">Gerência · Arquivamento</span><h2 id="archive-title">Arquivar demanda</h2><p id="archive-sub"></p></div>
       </header>
       <label class="form-field"><span>Motivo *</span>
         <select name="reason" required>
@@ -225,6 +225,7 @@
           <option value="demandas_de_teste">Demandas de teste (excluir dos relatórios)</option>
           <option value="demandas_finalizadas">Demandas finalizadas (manter nos relatórios)</option>
         </select></label>
+      <p class="task-hint" id="archive-warning" hidden><span class="material-icons-outlined">warning</span><span id="archive-warning-text"></span></p>
       <footer class="dialog-actions">
         <button type="button" class="btn-secondary" data-action="close-dialog">Cancelar</button>
         <button type="submit" class="btn-primary"><span class="material-icons-outlined">archive</span>Arquivar</button>
@@ -249,6 +250,7 @@
             <option value="urgente">Urgente</option>
           </select></label>
       </div>
+      <p class="task-hint assigned-hint" id="transfer-return" hidden><span class="material-icons-outlined">assignment_return</span><span id="transfer-return-text"></span></p>
       <div class="form-row" id="transfer-fila-row" hidden>
         <label class="form-field"><span id="transfer-fila-label">Regional *</span><select name="fila" id="transfer-fila"></select></label>
         <label class="form-field"><span>Comarca</span><select name="comarca" id="transfer-comarca"></select></label>

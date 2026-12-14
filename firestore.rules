@@ -155,6 +155,15 @@ service cloud.firestore {
           && (res.get('chatId', null) in [null, 'geral'] || request.auth.uid in res.members);
       }
 
+      // Na volta da Assessoria, o assessor só devolve para a fila ou para quem enviou (ou criou) a demanda.
+      function validReturnAssignee(req, res, boss) {
+        return req.get('assigneeId', null) == null
+          ? req.get('assigneeName', null) == null
+          : (req.assigneeId is string && req.assigneeId.size() > 0 && req.assigneeId.size() <= 128
+              && req.get('assigneeName', null) is string && req.assigneeName.size() > 0 && req.assigneeName.size() <= 120
+              && (boss || req.assigneeId == res.get('enviadoPorId', res.get('requesterId', null))));
+      }
+
       function canUpdateTask() {
         let req = request.resource.data;
         let res = resource.data;
@@ -169,12 +178,12 @@ service cloud.firestore {
           && req.get('assigneeId', null) == null
           && req.get('assigneeName', null) == null
           && req.get('nucleo', 'triagem') != 'triagem'
+          && req.get('enviadoPorId', null) in [null, request.auth.uid]
           && (boss || res.get('assigneeId', null) in [null, request.auth.uid]);
         let toSrv = curP == 'assessores' && req.get('painel', curP) == 'servidores'
           && res.status in ['pendente', 'andamento']
           && req.status == 'pendente'
-          && req.get('assigneeId', null) == null
-          && req.get('assigneeName', null) == null
+          && validReturnAssignee(req, res, boss)
           && (boss || (me.role == 'assessor' && res.get('nucleo', 'triagem') in assRegs && res.get('assigneeId', null) in [null, request.auth.uid]));
         let canEdit = res.status in ['pendente', 'andamento']
           && (boss
@@ -185,7 +194,8 @@ service cloud.firestore {
             || (me.role == 'assessor' && res.get('nucleo', 'triagem') in assRegs)
             || (canEdit && !diff.hasAny(['status', 'assigneeId', 'assigneeName', 'painel', 'notes'])))
           && (boss || res.get('assigneeId', null) in [null, request.auth.uid])
-          && diff.hasOnly(['status', 'assigneeId', 'assigneeName', 'notes', 'history', 'updatedAt', 'nucleo', 'comarca', 'regime', 'painel', 'tipo', 'agrupador', 'processo', 'descricao', 'prioridade', 'periodo', 'archivedAt', 'archiveReason', 'archivedBy'])
+          && diff.hasOnly(['status', 'assigneeId', 'assigneeName', 'notes', 'history', 'updatedAt', 'nucleo', 'comarca', 'regime', 'painel', 'tipo', 'agrupador', 'processo', 'descricao', 'prioridade', 'periodo', 'archivedAt', 'archiveReason', 'archivedBy', 'enviadoPorId'])
+          && (!diff.hasAny(['enviadoPorId']) || toAss)
           && (!diff.hasAny(['archivedAt', 'archiveReason', 'archivedBy'])
               || (boss
                   && diff.hasOnly(['archivedAt', 'archiveReason', 'archivedBy', 'history', 'updatedAt'])
@@ -269,6 +279,7 @@ service cloud.firestore {
             && getAfter(/databases/$(database)/documents/emailsForaPeriodo/$(request.resource.data.email.gmailId)).data.taskId == taskId
             && getAfter(/databases/$(database)/documents/emailsForaPeriodo/$(request.resource.data.email.gmailId)).data.periodo == request.resource.data.periodo)
         )
+        && !('enviadoPorId' in request.resource.data)
         && (!('painel' in request.resource.data) || request.resource.data.painel in ['servidores', 'assessores'])
         && (!('nucleo' in request.resource.data) || validFila(request.resource.data.nucleo))
         && (request.resource.data.get('painel', 'servidores') != 'assessores'

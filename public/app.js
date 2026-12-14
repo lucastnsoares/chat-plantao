@@ -111,6 +111,10 @@ const state = {
   adminFilter: 'pendente',
   adminQuery: '',
   adminRoleFilter: 'todos',
+  bulkFilters: { query: '', status: 'todas', painel: 'todos', fila: 'todas' },
+  bulkSelected: new Set(),
+  bulkRunning: false,
+  archiveIds: [],
   query: '',
   taskQuery: '',
   dialogTask: null,
@@ -378,6 +382,18 @@ function lastDespachoInfo(t) {
   });
   return lastDesp > lastEnc ? hist[lastDesp] : null;
 }
+// Quem recebe a demanda na volta da Assessoria: quem a enviou por último ou, se nasceu lá, quem a criou.
+// Retorna null (volta para a fila da regional) se a pessoa não puder atuar na Secretaria.
+function returnAssignee(task) {
+  const lastSend = [...(task.history || [])].reverse().find(h => h.action === 'encaminhar');
+  const uid = task.enviadoPorId || lastSend?.uid || task.requesterId;
+  // Demanda antiga, sem enviadoPorId: as regras só deixam o assessor devolver a quem a criou.
+  if (!classifica() && uid !== (task.enviadoPorId || task.requesterId)) return null;
+  const user = state.users.get(uid);
+  if (!user || user.status !== 'aprovado' || user.role === 'assessor') return null;
+  if (task.chatId && task.chatId !== 'geral' && !(task.members || []).includes(uid)) return null;
+  return user;
+}
 function origemInfo(t) {
   const o = taskOrigem(t);
   if (o === 'email') return ORIGENS.email;
@@ -501,6 +517,12 @@ function userMatchesTaskRules(u, task, currentOpen) {
   return true;
 }
 
+// Na redistribuição, o que está na Assessoria só pode ir para outro assessor da mesma regional.
+function userMatchesRedistribution(u, task, currentOpen) {
+  if (taskPainel(task) !== 'assessores') return userMatchesTaskRules(u, task, currentOpen);
+  return eligibleUsersForTask(task).some(e => e.id === u.id);
+}
+
 function eligibleUsersForTask(task) {
   const isDirect = task?.chatId && task.chatId !== 'geral';
   const isAssPanel = taskPainel(task) === 'assessores';
@@ -519,7 +541,7 @@ function eligibleUsersForTask(task) {
     .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
 }
 
-function planEquitableDistribution(tasks, selectedIds, strategy = 'received') {
+function planEquitableDistribution(tasks, selectedIds, strategy = 'received', matches = userMatchesTaskRules) {
   const allowed = new Set(selectedIds);
   const sim = new Map();
   for (const uid of allowed) {
@@ -532,7 +554,7 @@ function planEquitableDistribution(tasks, selectedIds, strategy = 'received') {
   const assignments = [];
   let skipped = 0;
   ordered.forEach((task, i) => {
-    const candidates = [...sim.values()].filter(s => userMatchesTaskRules(s.user, task, s.open));
+    const candidates = [...sim.values()].filter(s => matches(s.user, task, s.open));
     if (!candidates.length) { skipped++; return; }
     candidates.sort((a, b) => compareDistributionCandidates(a, b, strategy));
     const chosen = candidates[0];
@@ -773,7 +795,7 @@ function taskCard(task, { showChat = false, inModal = false, contextPainel = nul
   }
   const allMenu = [...menuItems, ...(menuItems.length && dangerItems.length ? ['<div class="tc-menu-sep"></div>'] : []), ...dangerItems];
 
-  const histMarkup = history.map(h => `<li><time>${esc(fmt(h.at))}</time> ${esc(formatHistoryPerson(h.name, h.uid))} ${esc(ACTION_VERB[h.action] || h.action)}${h.destinatario ? ` ${esc(formatHistoryPerson(h.destinatario, h.destinatarioId))}` : ''}${h.para ? ` · ${esc(filaNome(h.para))}` : ''}${h.comarca ? ` · ${esc(h.comarca)}` : ''}${h.paraTipo ? ` · assunto: “${esc(h.deTipo || '')}” → “${esc(h.paraTipo)}”` : ''}${h.paraAgrupador !== undefined && !h.paraTipo ? (h.action === 'assunto' ? ` “${esc(h.paraAgrupador)}”` : (h.deAgrupador ? ` · assunto: “${esc(h.deAgrupador)}” → “${esc(h.paraAgrupador || 'Sem assunto')}”` : ` · assunto: “${esc(h.paraAgrupador)}”`)) : ''}${h.prioridade ? ` · prioridade: ${h.prioridade === 'urgente' ? 'Urgente' : 'Normal'}` : ''}${h.action === 'prioridade' && h.note ? ` ${esc(h.note)}` : ''}${h.action === 'editar' && h.note ? ` (${esc(h.note)})` : ''}${h.action === 'regime' ? ` ${esc(h.note || '')}` : ''}</li>`).join('');
+  const histMarkup = history.map(h => `<li><time>${esc(fmt(h.at))}</time> ${esc(formatHistoryPerson(h.name, h.uid))} ${esc(ACTION_VERB[h.action] || h.action)}${h.destinatario ? ` ${esc(formatHistoryPerson(h.destinatario, h.destinatarioId))}` : ''}${h.deResponsavel ? ` (antes com ${esc(formatHistoryPerson(h.deResponsavel, h.deResponsavelId))})` : ''}${h.para ? ` · ${esc(filaNome(h.para))}` : ''}${h.retornoPara ? ` · responsável: ${esc(formatHistoryPerson(h.retornoPara, h.retornoParaId))}` : ''}${h.comarca ? ` · ${esc(h.comarca)}` : ''}${h.paraTipo ? ` · assunto: “${esc(h.deTipo || '')}” → “${esc(h.paraTipo)}”` : ''}${h.paraAgrupador !== undefined && !h.paraTipo ? (h.action === 'assunto' ? ` “${esc(h.paraAgrupador)}”` : (h.deAgrupador ? ` · assunto: “${esc(h.deAgrupador)}” → “${esc(h.paraAgrupador || 'Sem assunto')}”` : ` · assunto: “${esc(h.paraAgrupador)}”`)) : ''}${h.prioridade ? ` · prioridade: ${h.prioridade === 'urgente' ? 'Urgente' : 'Normal'}` : ''}${h.action === 'prioridade' && h.note ? ` ${esc(h.note)}` : ''}${h.action === 'editar' && h.note ? ` (${esc(h.note)})` : ''}${h.action === 'regime' ? ` ${esc(h.note || '')}` : ''}</li>`).join('');
   const lastNote = notes.length ? notes[notes.length - 1] : null;
   const mailCorpo = email ? String(mail.corpo || '').trim() : '';
   const mailAssunto = email ? String(mail.assunto || '').trim() : '';
@@ -1563,6 +1585,8 @@ function adminMarkup() {
   if (state.adminFilter === 'distribuicao' || state.me?.role !== 'gerencia') return distribuicaoMarkup();
   if (state.adminFilter === 'emails-fora-periodo') return emailReviewMarkup();
   if (state.adminFilter === 'relatorios') return reportMarkup();
+  if (state.adminFilter === 'redistribuir') return redistributeMarkup();
+  if (state.adminFilter === 'arquivar') return bulkArchiveMarkup();
   if (state.adminFilter === 'arquivadas') return archivedMarkup();
   const statusTab = ['pendente', 'aprovado', 'recusado'].includes(state.adminFilter) ? state.adminFilter : 'pendente';
   const allUsers = [...state.users.values()];
@@ -1804,6 +1828,18 @@ function renderSidebar() {
         title: 'Relatórios', preview: 'Recebidas e concluídas por período',
         active: state.adminFilter === 'relatorios'
       }));
+      items.push(sideItem({
+        action: 'admin-filter', attrs: 'data-filter="redistribuir"',
+        icon: '<span class="material-icons-outlined">swap_horiz</span>', iconClass: 'group',
+        title: 'Redistribuir demandas', preview: 'Passar as de uma pessoa aos demais',
+        active: state.adminFilter === 'redistribuir'
+      }));
+      items.push(sideItem({
+        action: 'admin-filter', attrs: 'data-filter="arquivar"',
+        icon: '<span class="material-icons-outlined">archive</span>', iconClass: 'group',
+        title: 'Arquivar em massa', preview: `${allTasks().length} demanda(s) nos painéis`,
+        active: state.adminFilter === 'arquivar'
+      }));
       const arquivadas = archivedTasks().length;
       items.push(sideItem({
         action: 'admin-filter', attrs: 'data-filter="arquivadas"',
@@ -1863,6 +1899,7 @@ function renderMain() {
   const list = main.querySelector('.messages');
   if (list) list.scrollTop = nearBottom ? list.scrollHeight : prevScroll;
   hydrateImages(main);
+  syncBulkSelection();
 }
 
 function renderDetailDialog() {
@@ -2002,17 +2039,171 @@ async function importarEmailPendente(id) {
   toast(`E-mail importado para o ${periodo}º período`);
 }
 
-async function arquivarDemanda(taskId, motivo) {
-  const task = state.tasks.get(taskId);
-  if (state.me?.role !== 'gerencia' || !task || task.archivedAt) return;
-  if (!['demandas_de_teste', 'demandas_finalizadas'].includes(motivo)) throw new Error('Motivo de arquivamento inválido.');
+function redistributeMarkup() {
+  const byPerson = new Map();
+  for (const t of allTasks()) {
+    if (!isOpen(t) || !t.assigneeId) continue;
+    const p = byPerson.get(t.assigneeId) || { id: t.assigneeId, name: t.assigneeName, total: 0, andamento: 0, assessoria: 0 };
+    p.total++;
+    if (t.status === 'andamento') p.andamento++;
+    if (taskPainel(t) === 'assessores') p.assessoria++;
+    byPerson.set(p.id, p);
+  }
+  // Inclui quem perdeu o acesso: as demandas dessa pessoa também precisam de novo responsável.
+  const people = [...byPerson.values()].map(p => ({ ...p, user: state.users.get(p.id) }))
+    .sort((a, b) => b.total - a.total || String(a.name).localeCompare(String(b.name), 'pt-BR'));
+  return `<div class="new-view">
+    <header class="view-heading">
+      <span class="brand-mark"><span class="material-icons-outlined">swap_horiz</span></span>
+      <div><span class="section-label">Gerência · Demandas</span><h2>Redistribuir demandas</h2>
+        <p>Passe as demandas em aberto de uma pessoa para os demais colaboradores. Você escolhe quem recebe e confere a prévia antes de confirmar.</p></div>
+    </header>
+    ${people.length ? `<div class="dist-list">${people.map(p => {
+      const name = p.user?.name || p.name || 'Responsável';
+      const detail = [p.user ? roleNome(p.user.role) : 'Usuário removido', p.user && p.user.status !== 'aprovado' ? 'Sem acesso' : '',
+        `${p.total} em aberto`, `${p.andamento} em andamento`, p.assessoria ? `${p.assessoria} na Assessoria` : ''].filter(Boolean).join(' · ');
+      return `<article class="dist-card"><div class="dist-card-head">
+        <span class="avatar">${esc(initials(name))}</span>
+        <span class="admin-who"><strong>${esc(name)}${p.id === state.uid ? ' (você)' : ''} ${userTagMarkup(p.id)}</strong><small>${esc(detail)}</small></span>
+        <button type="button" class="btn-secondary" data-action="open-auto-assign" data-scope="pessoa:${esc(p.id)}"><span class="material-icons-outlined">swap_horiz</span>Redistribuir (${p.total})</button>
+      </div></article>`;
+    }).join('')}</div>` : '<div class="empty-list"><div><span class="material-icons-outlined">task_alt</span><strong>Ninguém tem demandas em aberto</strong></div></div>'}
+  </div>`;
+}
+
+function bulkArchiveList() {
+  const { query: busca, status, painel, fila } = state.bulkFilters;
+  const q = semAcento(busca);
+  return allTasks()
+    .filter(t => status === 'todas' || (status === 'abertas' ? isOpen(t) : t.status === status))
+    .filter(t => painel === 'todos' || taskPainel(t) === painel)
+    .filter(t => fila === 'todas' || taskNucleo(t) === fila)
+    .filter(t => !q || semAcento([taskTitle(t), t.tipo, taskAgrupador(t), t.processo, t.descricao, t.comarca, t.requesterName,
+      t.assigneeName, t.email?.assunto, t.email?.de, t.email?.corpo].filter(Boolean).join(' ')).includes(q))
+    .sort((a, b) => (toDate(b.createdAt)?.getTime() || 0) - (toDate(a.createdAt)?.getTime() || 0));
+}
+
+function bulkArchiveMarkup() {
+  const list = bulkArchiveList();
+  // Só vale o que está na tela: o que saiu do filtro deixa de estar selecionado.
+  const visible = new Set(list.map(t => t.id));
+  state.bulkSelected = new Set([...state.bulkSelected].filter(id => visible.has(id)));
+  const n = state.bulkSelected.size;
+  const f = state.bulkFilters;
+  const option = (value, label, current) => `<option value="${esc(value)}" ${value === current ? 'selected' : ''}>${esc(label)}</option>`;
+  return `<div class="new-view">
+    <header class="view-heading">
+      <span class="brand-mark"><span class="material-icons-outlined">archive</span></span>
+      <div><span class="section-label">Gerência · Arquivo</span><h2>Arquivar em massa</h2>
+        <p>Filtre, selecione as demandas e arquive todas de uma vez. Elas saem dos painéis e podem ser restauradas em “Arquivadas”.</p></div>
+    </header>
+    <div class="admin-toolbar">
+      <label class="search-control task-search"><span class="material-icons-outlined">search</span>
+        <input id="bulk-search" type="search" placeholder="Buscar por processo, assunto, comarca, pessoa ou texto" value="${esc(f.query)}" autocomplete="off"></label>
+      <select class="origin-select" data-bulk-filter="status" aria-label="Filtrar por status">
+        ${option('todas', 'Todos os status', f.status)}${option('abertas', 'Em aberto', f.status)}${Object.entries(STATUS).map(([id, st]) => option(id, st.label, f.status)).join('')}
+      </select>
+      <select class="origin-select" data-bulk-filter="painel" aria-label="Filtrar por painel">
+        ${option('todos', 'Todos os painéis', f.painel)}${option('servidores', 'Secretaria', f.painel)}${option('assessores', 'Assessoria', f.painel)}
+      </select>
+      <select class="origin-select" data-bulk-filter="fila" aria-label="Filtrar por regional">
+        ${option('todas', 'Todas as regionais', f.fila)}${option('triagem', 'Sem regional', f.fila)}${FILA_IDS.map(id => option(id, filaNome(id), f.fila)).join('')}
+      </select>
+    </div>
+    ${list.length ? `<div class="bulk-bar">
+      <label class="bulk-all"><input type="checkbox" id="bulk-select-all" ${n === list.length ? 'checked' : ''}><span>Selecionar todas (${list.length})</span></label>
+      <span id="bulk-count" aria-live="polite">${bulkCountLabel(n)}</span>
+      <button type="button" class="btn-primary" id="bulk-archive-btn" data-action="bulk-archive" ${n && !state.bulkRunning ? '' : 'disabled'}><span class="material-icons-outlined">archive</span>Arquivar selecionadas</button>
+    </div>
+    <div class="bulk-list">${list.map(t => {
+      const s = taskDisplayStatus(t);
+      const sub = [t.processo, taskPainel(t) === 'assessores' ? 'Assessoria' : 'Secretaria', filaNome(taskNucleo(t)), t.comarca,
+        `Resp.: ${t.assigneeName || 'Sem responsável'}`, fmt(t.createdAt)].filter(Boolean).map(esc).join(' · ');
+      return `<div class="bulk-row">
+        <label><input type="checkbox" data-bulk-id="${esc(t.id)}" ${state.bulkSelected.has(t.id) ? 'checked' : ''}>
+          <span class="bulk-row-text"><strong>${esc(taskTitle(t))}</strong><small>${sub}</small></span></label>
+        <span class="status-pill ${esc(s.cls)}"><span class="material-icons-outlined">${s.icon}</span>${s.label}</span>
+        <button type="button" class="btn-link" data-action="open-detail" data-task-id="${esc(t.id)}">Ver</button>
+      </div>`;
+    }).join('')}</div>` : '<div class="empty-list"><div><span class="material-icons-outlined">inbox</span><strong>Nenhuma demanda encontrada</strong><p>Ajuste a busca ou os filtros.</p></div></div>'}
+  </div>`;
+}
+
+const bulkCountLabel = n => (n ? `${n} selecionada(s)` : 'Nenhuma selecionada');
+
+// Atualiza só a barra e as caixas, sem redesenhar a lista (preserva foco e rolagem).
+function syncBulkSelection() {
+  const boxes = [...document.querySelectorAll('[data-bulk-id]')];
+  boxes.forEach(box => { box.checked = state.bulkSelected.has(box.dataset.bulkId); });
+  const n = state.bulkSelected.size;
+  const all = $('#bulk-select-all');
+  if (!all) return;
+  all.checked = n > 0 && n === boxes.length;
+  all.indeterminate = n > 0 && n < boxes.length;
+  $('#bulk-count').textContent = bulkCountLabel(n);
+  $('#bulk-archive-btn').disabled = !n || state.bulkRunning;
+}
+
+function openArchiveDialog(ids) {
+  const tasks = ids.map(id => state.tasks.get(id)).filter(t => t && !t.archivedAt);
+  if (state.me?.role !== 'gerencia' || !tasks.length) return;
+  state.archiveIds = tasks.map(t => t.id);
+  const [first] = tasks;
+  const open = tasks.filter(isOpen).length;
+  const many = tasks.length > 1;
+  $('#archive-form').reset();
+  $('#archive-title').textContent = many ? `Arquivar ${tasks.length} demandas` : 'Arquivar demanda';
+  $('#archive-sub').textContent = many ? 'O motivo escolhido vale para todas as selecionadas.'
+    : `${taskTitle(first)}${first.processo ? ` · Proc. ${first.processo}` : ''}`;
+  $('#archive-warning').hidden = !open;
+  $('#archive-warning-text').textContent = many
+    ? `${open} de ${tasks.length} ainda não foram concluídas nem canceladas e sairão dos painéis.`
+    : 'Esta demanda ainda não foi concluída nem cancelada e sairá dos painéis.';
+  $('#archive-task-dialog').showModal();
+}
+
+async function arquivarDemandas(ids, motivo) {
+  if (state.me?.role !== 'gerencia') return;
+  if (state.bulkRunning) { toast('Aguarde: ainda há demandas sendo arquivadas.'); return; }
   const labels = { demandas_de_teste: 'Demandas de teste', demandas_finalizadas: 'Demandas finalizadas' };
-  await updateDoc(doc(db, 'tasks', taskId), {
+  if (!labels[motivo]) throw new Error('Motivo de arquivamento inválido.');
+  const pending = ids.filter(id => state.tasks.has(id) && !state.tasks.get(id).archivedAt);
+  if (!pending.length) return;
+  const update = () => ({
     archivedAt: serverTimestamp(), archiveReason: motivo, archivedBy: state.uid,
     history: arrayUnion({ uid: state.uid, name: state.me.name, action: 'arquivar', at: Timestamp.now(), note: labels[motivo] }),
     updatedAt: serverTimestamp()
   });
-  toast('Demanda arquivada');
+  const CHUNK = 100;
+  let done = 0;
+  let lastError = null;
+  state.bulkRunning = true;
+  syncBulkSelection();
+  try {
+    for (let i = 0; i < pending.length; i += CHUNK) {
+      const chunk = pending.slice(i, i + CHUNK);
+      if (pending.length > CHUNK) toast(`Arquivando… ${done} de ${pending.length}`, 0);
+      try {
+        const batch = writeBatch(db);
+        chunk.forEach(id => batch.update(doc(db, 'tasks', id), update()));
+        await batch.commit();
+        done += chunk.length;
+      } catch (batchError) {
+        // O lote falha inteiro por causa de uma só demanda (ex.: já arquivada por outra pessoa): tenta uma a uma.
+        lastError = batchError;
+        const results = await Promise.allSettled(chunk.map(id => updateDoc(doc(db, 'tasks', id), update())));
+        done += results.filter(r => r.status === 'fulfilled').length;
+      }
+    }
+  } finally {
+    state.bulkRunning = false;
+    syncBulkSelection();
+  }
+  if (!done) throw lastError;
+  const failed = pending.length - done;
+  if (failed) console.error(lastError);
+  toast(failed ? `${done} demanda(s) arquivada(s); ${failed} não puderam ser arquivadas.`
+    : (done === 1 ? 'Demanda arquivada' : `${done} demandas arquivadas`), failed ? 6000 : 2400);
 }
 
 async function restaurarDemanda(taskId) {
@@ -2234,10 +2425,10 @@ function boot() {
         }
       } else if (c.type === 'modified' && prev) {
         if (prev.assigneeId !== state.uid && next.assigneeId === state.uid && next.status === 'pendente') {
-          notify('Tarefa designada para você', `${next.tipo}${next.processo ? ` · Proc. ${next.processo}` : ''}`, `assign-${next.id}`);
+          notify(taskPainel(prev) === 'assessores' && taskPainel(next) === 'servidores' ? 'Retorno da assessoria para você' : 'Tarefa designada para você', `${next.tipo}${next.processo ? ` · Proc. ${next.processo}` : ''}`, `assign-${next.id}`);
         } else if (taskPainel(prev) !== 'assessores' && taskPainel(next) === 'assessores' && state.me?.role === 'assessor' && myAssessorRegionais().includes(taskNucleo(next))) {
           notify('Demanda enviada para Assessoria', `${next.tipo}${next.processo ? ` · Proc. ${next.processo}` : ''}`, `ass-${next.id}`);
-        } else if (taskPainel(prev) === 'assessores' && taskPainel(next) === 'servidores' && state.me?.role !== 'assessor') {
+        } else if (taskPainel(prev) === 'assessores' && taskPainel(next) === 'servidores' && state.me?.role !== 'assessor' && !next.assigneeId) {
           notify(`Retorno da assessoria · ${filaNome(taskNucleo(next))}`, `${next.tipo}${next.processo ? ` · Proc. ${next.processo}` : ''}`, `desp-${next.id}`);
         }
       }
@@ -2561,6 +2752,7 @@ async function designarTask(form) {
 
 function parseAutoScope(scope) {
   if (scope === 'geral') return { kind: 'geral', painel: state.overviewPainel, fila: state.overviewFila };
+  if (String(scope).startsWith('pessoa:')) return { kind: 'pessoa', uid: scope.slice('pessoa:'.length) };
   if (scope === 'servidores:todas') return { kind: 'todas_secretaria', painel: 'servidores', fila: 'todas' };
   const idx = String(scope || '').indexOf(':');
   if (idx > 0) return { kind: 'fila', painel: scope.slice(0, idx), fila: scope.slice(idx + 1) };
@@ -2569,6 +2761,7 @@ function parseAutoScope(scope) {
 
 function autoAssignTasksForScope(scope) {
   const parsed = parseAutoScope(scope);
+  if (parsed.kind === 'pessoa') return allTasks().filter(t => isOpen(t) && t.assigneeId === parsed.uid);
   if (parsed.kind === 'todas_secretaria') {
     return allTasks().filter(t => taskPainel(t) === 'servidores' && t.status === 'pendente' && !t.assigneeId);
   }
@@ -2589,12 +2782,20 @@ function autoAssignTasksForScope(scope) {
   return filaAll(parsed.fila, 'servidores').filter(matchesOrigin).filter(matchesAgrupador).filter(matchesRetorno).filter(matchesUrgent).filter(t => t.status === 'pendente' && !t.assigneeId);
 }
 
-function updateAutoAssignPreview() {
-  if (!state.autoAssignScope) return;
-  const tasks = state.autoAssignScope.taskIds.map(id => state.tasks.get(id)).filter(t => t && t.status === 'pendente' && !t.assigneeId);
+// Plano do diálogo aberto, conferindo de novo se cada demanda ainda está na situação de origem.
+function currentAutoAssignPlan() {
+  const { taskIds, fromUid } = state.autoAssignScope;
+  const tasks = taskIds.map(id => state.tasks.get(id)).filter(t => t && !t.archivedAt
+    && (fromUid ? isOpen(t) && t.assigneeId === fromUid : t.status === 'pendente' && !t.assigneeId));
   const selectedIds = [...document.querySelectorAll('#auto-assign-users input[type="checkbox"]:checked')].map(el => el.value);
   const strategy = $('#auto-assign-strategy').value;
-  const { assignments, sim, skipped } = planEquitableDistribution(tasks, selectedIds, strategy);
+  return { selectedIds, strategy, ...planEquitableDistribution(tasks, selectedIds, strategy, fromUid ? userMatchesRedistribution : userMatchesTaskRules) };
+}
+
+function updateAutoAssignPreview() {
+  if (!state.autoAssignScope) return;
+  const { fromUid, fromName } = state.autoAssignScope;
+  const { selectedIds, strategy, assignments, sim, skipped } = currentAutoAssignPlan();
   document.querySelectorAll('#auto-assign-users .auto-assign-row').forEach(row => {
     const uid = row.dataset.uid;
     const workload = userWorkload(uid);
@@ -2614,51 +2815,63 @@ function updateAutoAssignPreview() {
   });
   const submit = $('#auto-assign-submit');
   submit.disabled = !assignments.length;
-  submit.innerHTML = `<span class="material-icons-outlined">auto_awesome</span> Distribuir (${assignments.length})`;
+  submit.innerHTML = `<span class="material-icons-outlined">auto_awesome</span> ${fromUid ? 'Redistribuir' : 'Distribuir'} (${assignments.length})`;
   const preview = $('#auto-assign-preview');
   if (!selectedIds.length) {
     preview.textContent = 'Selecione ao menos um participante para distribuir as tarefas.';
   } else if (!assignments.length) {
-    preview.textContent = 'Nenhuma tarefa elegível para os participantes selecionados (verifique regras de regional, origem ou limite em aberto).';
+    preview.textContent = fromUid ? `Ninguém selecionado pode receber estas demandas (verifique regional, origem ou limite). Elas continuam com ${fromName}.`
+      : 'Nenhuma tarefa elegível para os participantes selecionados (verifique regras de regional, origem ou limite em aberto).';
   } else {
     const criterion = strategy === 'received' ? 'pelo total histórico de demandas recebidas' : 'pela carga atualmente em aberto';
-    preview.textContent = `${assignments.length} tarefa(s) serão distribuídas ${criterion} (mantendo status Pendente até cada servidor assumir).${skipped ? ` ${skipped} tarefa(s) ficaram de fora por regra de regional, origem, limite ou conversa privada.` : ''}`;
+    preview.textContent = fromUid
+      ? `${assignments.length} demanda(s) serão redistribuídas ${criterion} e voltam a Pendente até o novo responsável assumir.${skipped ? ` ${skipped} continuam com ${fromName}, por regra de regional, origem, limite ou conversa privada.` : ''}`
+      : `${assignments.length} tarefa(s) serão distribuídas ${criterion} (mantendo status Pendente até cada servidor assumir).${skipped ? ` ${skipped} tarefa(s) ficaram de fora por regra de regional, origem, limite ou conversa privada.` : ''}`;
   }
 }
 
 function openAutoAssignDialog(scope) {
-  const tasks = autoAssignTasksForScope(scope);
-  if (!tasks.length) { toast('Não há tarefas pendentes sem responsável neste filtro.'); return; }
   const parsed = parseAutoScope(scope);
-  const filaLabel = parsed.kind === 'geral' ? 'Visão geral'
+  const fromUid = parsed.kind === 'pessoa' ? parsed.uid : null;
+  if (fromUid && state.me?.role !== 'gerencia') return;
+  const tasks = autoAssignTasksForScope(scope);
+  if (!tasks.length) { toast(fromUid ? 'Esta pessoa não tem demandas em aberto.' : 'Não há tarefas pendentes sem responsável neste filtro.'); return; }
+  const fromName = fromUid ? (state.users.get(fromUid)?.name || tasks[0].assigneeName || 'Responsável') : '';
+  const filaLabel = fromUid ? '' : parsed.kind === 'geral' ? 'Visão geral'
     : parsed.kind === 'todas_secretaria' ? 'Todas as regionais'
     : parsed.fila === 'triagem' ? 'Sem regional' : filaNome(parsed.fila);
   const label = parsed.kind === 'geral' ? filaLabel : `Painel Secretaria · ${filaLabel}`;
-  state.autoAssignScope = { scope, painel: 'servidores', label, taskIds: tasks.map(t => t.id) };
+  state.autoAssignScope = { scope, painel: 'servidores', label, fromUid, fromName, taskIds: tasks.map(t => t.id) };
+  $('#auto-assign-title').textContent = fromUid ? `Redistribuir demandas de ${fromName}` : 'Designação automática';
   $('#auto-assign-strategy').value = 'received';
-  $('#auto-assign-sub').textContent = `${label} · ${tasks.length} tarefa(s) sem responsável`;
-  $('#auto-assign-count').innerHTML = `<strong>Quem participa da distribuição?</strong>`;
-  const approved = [...state.users.values()].filter(u => u.status === 'aprovado' && (u.role || 'servidor') !== 'assessor')
+  $('#auto-assign-sub').textContent = fromUid ? `${tasks.length} demanda(s) em aberto` : `${label} · ${tasks.length} tarefa(s) sem responsável`;
+  $('#auto-assign-count').innerHTML = `<strong>${fromUid ? 'Quem vai receber?' : 'Quem participa da distribuição?'}</strong>`;
+  const needsSec = !fromUid || tasks.some(t => taskPainel(t) === 'servidores');
+  const needsAss = Boolean(fromUid) && tasks.some(t => taskPainel(t) === 'assessores');
+  const approved = [...state.users.values()].filter(u => u.status === 'aprovado' && u.id !== fromUid
+    && ((u.role || 'servidor') === 'assessor' ? needsAss : needsSec))
     .sort((a, b) => Number(userAutoConfig(b).recebe) - Number(userAutoConfig(a).recebe)
       || userWorkload(a.id).received - userWorkload(b.id).received || a.name.localeCompare(b.name, 'pt-BR'));
   $('#auto-assign-users').innerHTML = approved.map(u => {
-    const cfg = userAutoConfig(u);
+    const isAss = u.role === 'assessor';
+    const pre = isAss || userAutoConfig(u).recebe;
+    const summary = isAss ? `Regionais: ${userAssessorRegionais(u).map(numero).join(', ') || 'nenhuma'}` : userAutoSummary(u);
     const w = userWorkload(u.id);
     return `<label class="auto-assign-row" data-uid="${esc(u.id)}">
-      <input type="checkbox" value="${esc(u.id)}" data-role="${esc(u.role || 'servidor')}" data-default="${cfg.recebe ? '1' : '0'}" ${cfg.recebe ? 'checked' : ''}>
-      <span class="auto-assign-name"><strong>${esc(u.name)}${u.id === state.uid ? ' (você)' : ''} ${userTagMarkup(u.id)}</strong><small>${roleNome(u.role)} · ${esc(userAutoSummary(u))} · ${w.received} demandas recebidas</small></span>
+      <input type="checkbox" value="${esc(u.id)}" data-role="${esc(u.role || 'servidor')}" data-default="${pre ? '1' : '0'}" ${pre ? 'checked' : ''}>
+      <span class="auto-assign-name"><strong>${esc(u.name)}${u.id === state.uid ? ' (você)' : ''} ${userTagMarkup(u.id)}</strong><small>${roleNome(u.role)} · ${esc(summary)} · ${w.received} demandas recebidas</small></span>
       <span class="auto-assign-load">${w.received} recebidas</span>
     </label>`;
-  }).join('') || '<div class="empty-list"><div><strong>Nenhum servidor aprovado</strong></div></div>';
+  }).join('') || `<div class="empty-list"><div><strong>${fromUid ? 'Nenhum outro colaborador disponível' : 'Nenhum servidor aprovado'}</strong></div></div>`;
   updateAutoAssignPreview();
   $('#auto-assign-dialog').showModal();
 }
 
 async function executeAutoAssign() {
   if (!state.autoAssignScope) return 0;
-  const tasks = state.autoAssignScope.taskIds.map(id => state.tasks.get(id)).filter(t => t && t.status === 'pendente' && !t.assigneeId);
-  const selectedIds = [...document.querySelectorAll('#auto-assign-users input[type="checkbox"]:checked')].map(el => el.value);
-  const { assignments } = planEquitableDistribution(tasks, selectedIds, $('#auto-assign-strategy').value);
+  const { fromUid, fromName } = state.autoAssignScope;
+  if (fromUid && state.me?.role !== 'gerencia') return 0;
+  const { assignments } = currentAutoAssignPlan();
   if (!assignments.length) return 0;
   const at = Timestamp.now();
   const CHUNK = 100;
@@ -2667,7 +2880,8 @@ async function executeAutoAssign() {
     for (const { task, user } of assignments.slice(i, i + CHUNK)) {
       const entry = {
         uid: state.uid, name: state.me.name, action: 'designar', at,
-        destinatario: user.name, destinatarioId: user.id, auto: true
+        destinatario: user.name, destinatarioId: user.id, auto: true,
+        ...(fromUid ? { deResponsavel: fromName, deResponsavelId: fromUid } : {})
       };
       batch.update(doc(db, 'tasks', task.id), {
         assigneeId: user.id, assigneeName: user.name, status: 'pendente',
@@ -2675,7 +2889,9 @@ async function executeAutoAssign() {
       });
       if (canPostToTaskChat(task)) {
         const proc = task.processo ? ` · Proc. ${task.processo}` : '';
-        const text = `${state.me.name} designou “${task.tipo}”${proc} para ${user.name} (distribuição automática)`.slice(0, 4000);
+        const text = (fromUid
+          ? `${state.me.name} redistribuiu “${task.tipo}”${proc} de ${fromName} para ${user.name}`
+          : `${state.me.name} designou “${task.tipo}”${proc} para ${user.name} (distribuição automática)`).slice(0, 4000);
         batch.set(doc(collection(db, 'chats', task.chatId, 'messages')), {
           authorId: state.uid, authorName: state.me.name, createdAt: serverTimestamp(),
           kind: 'system', taskId: task.id, action: 'designar', text
@@ -2921,6 +3137,11 @@ function openTransferDialog(taskId, mode) {
   });
   $('#transfer-submit').disabled = !isDesp && !agOk;
   $('#transfer-prioridade').value = task.prioridade === 'urgente' ? 'urgente' : 'normal';
+  const returnTo = isDesp ? returnAssignee(task) : null;
+  $('#transfer-return').hidden = !isDesp;
+  $('#transfer-return-text').textContent = returnTo
+    ? `Volta para ${returnTo.name}${returnTo.id === state.uid ? ' (você)' : ''}, que enviou a demanda, para conclusão.`
+    : 'Quem enviou não está disponível na Secretaria: a demanda volta para a fila da regional, sem responsável.';
   $('#transfer-fila-row').hidden = !canPickRegion;
   $('#transfer-fila-label').textContent = isDesp ? 'Regional de destino *' : 'Regional *';
   const filaSel = $('#transfer-fila');
@@ -2967,9 +3188,11 @@ async function submitTransfer(form) {
   const nextPrio = data.prioridade === 'urgente' ? 'urgente' : 'normal';
   const prioChanged = nextPrio !== (task.prioridade || 'normal');
   const nextComarca = canPickRegion ? (data.comarca || '').trim() : (task.comarca || '');
+  const returnTo = isDesp ? returnAssignee(task) : null;
   const entry = {
     uid: state.uid, name: state.me.name, action: mode, at,
     para: nextFila, ...(nextComarca ? { comarca: nextComarca } : {}),
+    ...(returnTo ? { retornoPara: returnTo.name, retornoParaId: returnTo.id } : {}),
     ...(agChanged ? { deAgrupador: curAg, paraAgrupador: nextAg } : {}),
     ...(prioChanged ? { prioridade: nextPrio } : {}),
     ...(note ? { note } : {})
@@ -2977,8 +3200,9 @@ async function submitTransfer(form) {
   const update = {
     painel: nextPainel,
     status: 'pendente',
-    assigneeId: null,
-    assigneeName: null,
+    assigneeId: returnTo?.id || null,
+    assigneeName: returnTo?.name || null,
+    ...(isDesp ? {} : { enviadoPorId: state.uid }),
     history: arrayUnion(entry),
     updatedAt: serverTimestamp(),
     ...(agChanged ? { agrupador: nextAg || null } : {}),
@@ -2996,13 +3220,13 @@ async function submitTransfer(form) {
   if (canPostToTaskChat(task)) {
     const proc = task.processo ? ` · Proc. ${task.processo}` : '';
     const text = isDesp
-      ? `${state.me.name} despachou “${task.tipo}”${proc} para ${filaNome(nextFila)}${nextComarca ? ` · ${nextComarca}` : ''}${note ? ` — ${note}` : ''}`
+      ? `${state.me.name} despachou “${task.tipo}”${proc} para ${filaNome(nextFila)}${nextComarca ? ` · ${nextComarca}` : ''}${returnTo ? ` · responsável: ${returnTo.name}` : ''}${note ? ` — ${note}` : ''}`
       : `${state.me.name} encaminhou “${task.tipo}”${proc} para o painel da Assessoria · ${filaNome(nextFila)}${nextComarca ? ` · ${nextComarca}` : ''}${note ? ` — ${note}` : ''}`;
     await sendMessage(task.chatId, { kind: 'system', taskId: task.id, action: mode, text: text.slice(0, 4000) }, batch);
   } else {
     await batch.commit();
   }
-  return isDesp ? `Demanda devolvida para ${filaNome(nextFila)}` : `Demanda encaminhada à Assessoria · ${filaNome(nextFila)}`;
+  return isDesp ? `Demanda devolvida para ${returnTo ? `${returnTo.name} · ` : ''}${filaNome(nextFila)}` : `Demanda encaminhada à Assessoria · ${filaNome(nextFila)}`;
 }
 
 function fillEditTaskComarcas(fila, selected = '') {
@@ -3183,13 +3407,9 @@ document.addEventListener('click', async event => {
   }
   if (action === 'open-detail') openTaskDetail(t.dataset.taskId);
   if (action === 'open-archive') {
-    const task = state.tasks.get(t.dataset.taskId);
-    if (state.me?.role !== 'gerencia' || !task || task.archivedAt) return;
-    state.dialogTask = task.id;
-    $('#archive-form').reset();
-    $('#archive-sub').textContent = `${taskTitle(task)}${task.processo ? ` · Proc. ${task.processo}` : ''}`;
-    $('#archive-task-dialog').showModal();
+    openArchiveDialog([t.dataset.taskId]);
   }
+  if (action === 'bulk-archive') openArchiveDialog([...state.bulkSelected]);
   if (action === 'import-review-email') {
     try { await importarEmailPendente(t.dataset.id); }
     catch (e) { fail(e, 'importar o e-mail'); }
@@ -3209,6 +3429,7 @@ document.addEventListener('click', async event => {
   }
   if (action === 'admin-filter') {
     state.adminFilter = t.dataset.filter;
+    state.bulkSelected.clear();
     state.adminRoleFilter = 'todos';
     renderAll();
   }
@@ -3442,7 +3663,7 @@ document.addEventListener('submit', async event => {
     try {
       const n = await executeAutoAssign();
       $('#auto-assign-dialog').close();
-      if (n) toast(`${n} tarefa(s) distribuída(s) equitativamente`);
+      if (n) toast(state.autoAssignScope.fromUid ? `${n} demanda(s) de ${state.autoAssignScope.fromName} redistribuída(s)` : `${n} tarefa(s) distribuída(s) equitativamente`);
     } catch (e) { fail(e, 'distribuir as tarefas'); }
   }
   if (form.id === 'note-form') {
@@ -3455,8 +3676,8 @@ document.addEventListener('submit', async event => {
     event.preventDefault();
     const motivo = form.reason.value;
     $('#archive-task-dialog').close();
-    try { await arquivarDemanda(state.dialogTask, motivo); }
-    catch (e) { fail(e, 'arquivar a demanda'); }
+    try { await arquivarDemandas(state.archiveIds, motivo); }
+    catch (e) { fail(e, 'arquivar'); }
   }
 });
 
@@ -3472,6 +3693,14 @@ document.addEventListener('input', event => {
     const pos = event.target.selectionStart;
     renderMain();
     const input = document.getElementById('task-search');
+    input.focus();
+    input.setSelectionRange(pos, pos);
+  }
+  if (event.target.id === 'bulk-search') {
+    state.bulkFilters.query = event.target.value;
+    const pos = event.target.selectionStart;
+    renderMain();
+    const input = document.getElementById('bulk-search');
     input.focus();
     input.setSelectionRange(pos, pos);
   }
@@ -3535,6 +3764,15 @@ document.addEventListener('change', event => {
   }
   if (el.id === 'overview-fila') { state.overviewFila = el.value; renderMain(); }
   if (el.id === 'overview-assignee') { state.overviewAssignee = el.value; renderMain(); }
+  if (el.dataset.bulkFilter) { state.bulkFilters[el.dataset.bulkFilter] = el.value; renderMain(); }
+  if (el.id === 'bulk-select-all') {
+    state.bulkSelected = new Set(el.checked ? [...document.querySelectorAll('[data-bulk-id]')].map(box => box.dataset.bulkId) : []);
+    syncBulkSelection();
+  }
+  if (el.dataset.bulkId) {
+    if (el.checked) state.bulkSelected.add(el.dataset.bulkId); else state.bulkSelected.delete(el.dataset.bulkId);
+    syncBulkSelection();
+  }
   if (el.id === 'admin-role-filter') { state.adminRoleFilter = el.value; renderMain(); }
   if (el.dataset.change === 'review-period') {
     state.reviewPeriods.set(el.dataset.id, Number(el.value));

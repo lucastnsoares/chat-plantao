@@ -487,9 +487,9 @@ test('painel servidores ↔ assessores: criar demanda de painel, encaminhar e de
     status: 'concluida',
     history: h('carol', 'concluir'), updatedAt: serverTimestamp()
   }));
-  // Não pode devolver mantendo assigneeId preenchido
+  // Não pode devolver para quem não enviou nem criou a demanda
   await assertFails(updateDoc(doc(as('carol'), 'tasks/p1'), {
-    painel: 'servidores', status: 'pendente', assigneeId: 'alice', assigneeName: 'alice',
+    painel: 'servidores', status: 'pendente', assigneeId: 'bob', assigneeName: 'bob',
     history: h('carol', 'despachar'), updatedAt: serverTimestamp()
   }));
   // Assessor NÃO pode alterar regional nem comarca ao despachar
@@ -603,6 +603,50 @@ test('regional obrigatória ao enviar para Assessoria; servidor escolhe/troca no
   await assertSucceeds(updateDoc(doc(as('carol'), 'tasks/r3'), {
     descricao: 'Detalhe', history: h('carol', 'editar'), updatedAt: serverTimestamp()
   }));
+});
+
+test('retorno da assessoria: volta para quem enviou ou criou; redistribuição entre pessoas é da gerência', async () => {
+  await assertSucceeds(updateDoc(doc(as('boss'), 'users/carol'), { role: 'assessor', assessorRegionais: ['I.1'] }));
+  const h = (uid, action) => arrayUnion({ uid, action, at: Timestamp.now() });
+  const nova = (uid, extra = {}) => ({
+    origem: 'painel', painel: 'assessores', chatId: null, members: [], nucleo: 'I.1', periodo: 1, comarca: '',
+    processo: '1', tipo: 'Alvará', descricao: '', prioridade: 'normal', agrupador: 'Alvará',
+    requesterId: uid, requesterName: uid, assigneeId: null, assigneeName: null, status: 'pendente', notes: [],
+    history: [{ uid, action: 'criou' }], createdAt: serverTimestamp(), updatedAt: serverTimestamp(), ...extra
+  });
+  const volta = (uid, para, extra = {}) => ({
+    painel: 'servidores', status: 'pendente', assigneeId: para, assigneeName: para,
+    history: h(uid, 'despachar'), updatedAt: serverTimestamp(), ...extra
+  });
+  const envio = (uid, enviadoPorId) => ({
+    painel: 'assessores', status: 'pendente', assigneeId: null, assigneeName: null, enviadoPorId,
+    history: h(uid, 'encaminhar'), updatedAt: serverTimestamp()
+  });
+  const t = uid => doc(as(uid), 'tasks/v1');
+
+  // enviadoPorId não pode ser forjado na criação, fora do envio nem em nome de outra pessoa
+  await assertFails(setDoc(t('alice'), nova('alice', { enviadoPorId: 'bob' })));
+  await assertSucceeds(setDoc(t('alice'), nova('alice')));
+  await assertFails(updateDoc(t('carol'), volta('carol', 'bob', { enviadoPorId: 'bob' })));
+
+  // Criada direto na Assessoria: volta para quem criou
+  await assertFails(updateDoc(t('carol'), volta('carol', 'bob')));
+  await assertFails(updateDoc(t('carol'), volta('carol', 'alice', { status: 'andamento' })));
+  await assertSucceeds(updateDoc(t('carol'), volta('carol', 'alice')));
+
+  // Gerência redistribui de alice para bob, inclusive em andamento; servidor não
+  await assertSucceeds(updateDoc(t('alice'), {
+    status: 'andamento', assigneeId: 'alice', assigneeName: 'alice', history: h('alice', 'assumir'), updatedAt: serverTimestamp()
+  }));
+  const passar = uid => ({ status: 'pendente', assigneeId: 'bob', assigneeName: 'bob', history: h(uid, 'designar'), updatedAt: serverTimestamp() });
+  await assertFails(updateDoc(t('alice'), passar('alice')));
+  await assertSucceeds(updateDoc(t('boss'), passar('boss')));
+
+  // Enviada por bob: agora volta para bob, não para alice (que criou)
+  await assertFails(updateDoc(t('bob'), envio('bob', 'alice')));
+  await assertSucceeds(updateDoc(t('bob'), envio('bob', 'bob')));
+  await assertFails(updateDoc(t('carol'), volta('carol', 'alice')));
+  await assertSucceeds(updateDoc(t('carol'), volta('carol', 'bob')));
 });
 
 test('agrupadores: só gerência cadastra/edita; servidores e assessores selecionam/alteram ao encaminhar e despachar', async () => {
