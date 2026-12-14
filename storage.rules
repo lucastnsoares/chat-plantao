@@ -7,6 +7,10 @@ service firebase.storage {
       return request.auth != null
         && firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.status == 'aprovado';
     }
+    function isGerencia() {
+      return approved()
+        && firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.role == 'gerencia';
+    }
     function canChat(chatId) {
       return approved() && (chatId == 'geral'
         || (chatId.split('_').size() == 2 && request.auth.uid in chatId.split('_')));
@@ -21,6 +25,13 @@ service firebase.storage {
     // Anexos dos pedidos por e-mail: gravados só pela Cloud Function.
     match /pedidos/{pedidoId}/{fileName} {
       allow read: if approved();
+      allow write: if false;
+    }
+
+    match /revisao/{emailId}/{fileName} {
+      allow read: if approved()
+        && (isGerencia()
+            || firestore.get(/databases/(default)/documents/emailsForaPeriodo/$(emailId)).data.status == 'importado');
       allow write: if false;
     }
   }

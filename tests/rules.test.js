@@ -2,7 +2,7 @@
 import { test, before, after, beforeEach } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { initializeTestEnvironment, assertFails, assertSucceeds } from '@firebase/rules-unit-testing';
-import { doc, getDoc, setDoc, updateDoc, collection, getDocs, query, where, serverTimestamp, Timestamp, arrayUnion } from 'firebase/firestore';
+import { doc, getDoc, setDoc, updateDoc, writeBatch, collection, getDocs, query, where, serverTimestamp, Timestamp, arrayUnion } from 'firebase/firestore';
 import { ref, uploadString, getBytes } from 'firebase/storage';
 
 const BOSS = 'gabriel.souza.biagini@tjmg.jus.br';
@@ -135,6 +135,57 @@ test('storage: só aprovados e participantes', async () => {
   await assertFails(uploadString(ref(st('pend'), 'chats/geral/p.txt'), 'oi'));
   await assertSucceeds(uploadString(ref(st('carol'), 'chats/geral/c.txt'), 'oi'));
   await assertFails(uploadString(ref(st('alice'), `chats/${DM}/a.txt`), 'sobrescrever'));
+});
+
+test('e-mails fora do período: só gerência lê, importa junto com a tarefa ou descarta', async () => {
+  await env.withSecurityRulesDisabled(async ctx => {
+    const db = ctx.firestore();
+    await setDoc(doc(db, 'emailsForaPeriodo/gmail-1'), {
+      gmailId: 'gmail-1', de: 'remetente@x.com', assunto: 'Pedido', corpo: 'Texto',
+      recebidoEm: Timestamp.now(), anexos: [], status: 'pendente'
+    });
+    await uploadString(ref(ctx.storage(), 'revisao/gmail-1/anexo.txt'), 'anexo');
+  });
+  const review = db => doc(db, 'emailsForaPeriodo/gmail-1');
+  await assertSucceeds(getDoc(review(as('boss'))));
+  await assertFails(getDoc(review(as('alice'))));
+  await assertFails(updateDoc(review(as('alice')), { status: 'descartado', reviewedBy: 'alice', reviewedAt: serverTimestamp() }));
+
+  const manager = as('boss');
+  const batch = writeBatch(manager);
+  batch.set(doc(manager, 'tasks/email_gmail-1'), {
+    origem: 'email', chatId: null, members: [], nucleo: 'I.2', periodo: 2, comarca: 'Abaeté',
+    processo: '', tipo: 'Demanda recebida por e-mail', descricao: '', prioridade: 'normal',
+    email: { gmailId: 'gmail-1', recebidoEm: Timestamp.now(), anexos: [{ path: 'revisao/gmail-1/anexo.txt' }] },
+    requesterId: null, requesterName: 'remetente', assigneeId: null, assigneeName: null,
+    status: 'pendente', notes: [], history: [{ uid: 'email', action: 'recebido' }],
+    createdAt: serverTimestamp(), updatedAt: serverTimestamp()
+  });
+  batch.update(review(manager), {
+    status: 'importado', periodo: 2, taskId: 'email_gmail-1',
+    reviewedBy: 'boss', reviewedAt: serverTimestamp()
+  });
+  await assertSucceeds(batch.commit());
+
+  const st = uid => env.authenticatedContext(uid, { email: `${uid}@x.com` }).storage();
+  await assertSucceeds(getBytes(ref(st('alice'), 'revisao/gmail-1/anexo.txt')));
+});
+
+test('arquivamento: só gerência arquiva e restaura; arquivadas ficam bloqueadas', async () => {
+  const task = db => doc(db, 'tasks/t1');
+  const archive = {
+    archivedAt: serverTimestamp(), archiveReason: 'demandas_de_teste', archivedBy: 'boss',
+    history: arrayUnion({ uid: 'boss', action: 'arquivar', at: Timestamp.now() }), updatedAt: serverTimestamp()
+  };
+  await assertFails(updateDoc(task(as('alice')), archive));
+  await assertSucceeds(updateDoc(task(as('boss')), archive));
+  await assertFails(updateDoc(task(as('alice')), {
+    status: 'cancelada', history: arrayUnion({ uid: 'alice', action: 'cancelar', at: Timestamp.now() }), updatedAt: serverTimestamp()
+  }));
+  await assertSucceeds(updateDoc(task(as('boss')), {
+    archivedAt: null, archiveReason: null, archivedBy: null,
+    history: arrayUnion({ uid: 'boss', action: 'desarquivar', at: Timestamp.now() }), updatedAt: serverTimestamp()
+  }));
 });
 
 test('cargos e marcador: só gerência define; subgerência é aceita', async () => {
@@ -459,6 +510,59 @@ test('painel servidores ↔ assessores: criar demanda de painel, encaminhar e de
     painel: 'assessores', status: 'pendente', assigneeId: null, assigneeName: null,
     tipo: 'Minutar decisão',
     history: h('bob', 'encaminhar'), updatedAt: serverTimestamp()
+  }));
+});
+
+test('regional obrigatória ao enviar para Assessoria; servidor escolhe/troca no envio e assessor nunca troca', async () => {
+  await assertSucceeds(updateDoc(doc(as('boss'), 'users/carol'), { role: 'assessor', assessorRegionais: ['I.1', 'V.1'] }));
+  const h = (uid, action) => arrayUnion({ uid, action, at: Timestamp.now() });
+  const nova = (uid, extra) => ({
+    origem: 'painel', painel: 'assessores', chatId: null, members: [],
+    nucleo: 'I.1', periodo: 1, comarca: '', processo: '0005000-00.2026.8.13.0024',
+    tipo: 'Alvará', descricao: '', prioridade: 'normal', agrupador: 'Alvará',
+    requesterId: uid, requesterName: uid, assigneeId: null, assigneeName: null,
+    status: 'pendente', notes: [], history: [{ uid, action: 'criou' }],
+    createdAt: serverTimestamp(), updatedAt: serverTimestamp(), ...extra
+  });
+  const envio = (uid, extra = {}) => ({
+    painel: 'assessores', status: 'pendente', assigneeId: null, assigneeName: null,
+    history: h(uid, 'encaminhar'), updatedAt: serverTimestamp(), ...extra
+  });
+
+  // Criação direta na Assessoria exige regional; na Secretaria pode nascer sem
+  await assertFails(setDoc(doc(as('alice'), 'tasks/r0'), nova('alice', { nucleo: 'triagem' })));
+  await assertSucceeds(setDoc(doc(as('alice'), 'tasks/r1'), nova('alice', { nucleo: 'triagem', periodo: null, painel: 'servidores' })));
+
+  // Bob (não criador) não troca a regional fora do envio, nem envia sem regional
+  await assertFails(updateDoc(doc(as('bob'), 'tasks/r1'), {
+    nucleo: 'V.2', comarca: 'Araxá', history: h('bob', 'mover'), updatedAt: serverTimestamp()
+  }));
+  await assertFails(updateDoc(doc(as('bob'), 'tasks/r1'), envio('bob')));
+  await assertFails(updateDoc(doc(as('boss'), 'tasks/r1'), envio('boss')));
+  // Período precisa corresponder à regional escolhida
+  await assertFails(updateDoc(doc(as('bob'), 'tasks/r1'), envio('bob', { nucleo: 'V.2', periodo: 1, comarca: 'Araxá' })));
+  // Escolhe a regional no envio
+  await assertSucceeds(updateDoc(doc(as('bob'), 'tasks/r1'), envio('bob', { nucleo: 'V.2', periodo: 2, comarca: 'Araxá' })));
+
+  // Troca a regional já definida no envio
+  await assertSucceeds(setDoc(doc(as('alice'), 'tasks/r2'), nova('alice', { painel: 'servidores' })));
+  await assertSucceeds(updateDoc(doc(as('bob'), 'tasks/r2'), envio('bob', { nucleo: 'V.1', comarca: 'Araxá' })));
+
+  // Já na Assessoria, ninguém devolve a regional para triagem, mas a gerência troca
+  await assertFails(updateDoc(doc(as('boss'), 'tasks/r2'), {
+    nucleo: 'triagem', comarca: '', history: h('boss', 'mover'), updatedAt: serverTimestamp()
+  }));
+  await assertSucceeds(updateDoc(doc(as('boss'), 'tasks/r2'), {
+    nucleo: 'I.1', comarca: 'Belo Horizonte', history: h('boss', 'mover'), updatedAt: serverTimestamp()
+  }));
+
+  // Assessor não troca regional nem em demanda que ele mesmo criou, mas edita os demais campos
+  await assertSucceeds(setDoc(doc(as('carol'), 'tasks/r3'), nova('carol')));
+  await assertFails(updateDoc(doc(as('carol'), 'tasks/r3'), {
+    nucleo: 'V.1', comarca: 'Araxá', history: h('carol', 'editar'), updatedAt: serverTimestamp()
+  }));
+  await assertSucceeds(updateDoc(doc(as('carol'), 'tasks/r3'), {
+    descricao: 'Detalhe', history: h('carol', 'editar'), updatedAt: serverTimestamp()
   }));
 });
 

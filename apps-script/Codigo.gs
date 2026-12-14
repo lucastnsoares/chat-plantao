@@ -1,6 +1,7 @@
 /**
- * Chat Plantão — envia cada e-mail que chega na caixa do plantão para o site e mantém os marcadores do Gmail:
+ * Chat Plantão — envia os e-mails para o site e mantém os marcadores do Gmail:
  *   "No sistema"      → o e-mail já virou card no site;
+ *   "Fora do período" → aguarda análise da gerência antes de virar demanda;
  *   <marcador da pessoa> → quem pegou o pedido no site (definido na aba Gerência; padrão: o nome);
  *   "Concluído"       → o pedido foi concluído no site.
  *
@@ -9,10 +10,12 @@
  *   2. Configurações do projeto (engrenagem) → Propriedades do script → adicione SEGREDO com o valor
  *      de apps-script/SEGREDO.local.txt (é a senha que as Cloud Functions exigem; não compartilhe).
  *   3. Selecione a função "instalar" e clique em Executar. Autorize o acesso ao Gmail.
- *   Pronto: a cada minuto os e-mails novos viram cards e os marcadores são atualizados. Para parar: "desinstalar".
+ *   Pronto: a cada minuto os e-mails novos são processados e os marcadores atualizados.
+ *   Para importar mensagens antigas, execute "reprocessarEmailsAntigos". Para parar: "desinstalar".
  */
 const URL_BASE = 'https://southamerica-east1-chat-plantao-tjmg.cloudfunctions.net/';
 const MARCADOR_SISTEMA = 'No sistema';
+const MARCADOR_REVISAO = 'Fora do período';
 const MARCADOR_CONCLUIDO = 'Concluído';
 const MAX_ANEXOS = 20 * 1024 * 1024; // por e-mail; o que passar disso fica só no e-mail
 
@@ -35,6 +38,7 @@ function instalar() {
   props.setProperty('ULTIMO', String(Date.now()));
   props.setProperty('SYNC_DESDE', '0'); // a primeira sincronização confere os marcadores de todos os pedidos
   rotulo(MARCADOR_SISTEMA);
+  rotulo(MARCADOR_REVISAO);
   rotulo(MARCADOR_CONCLUIDO);
   ScriptApp.newTrigger('processarEmails').timeBased().everyMinutes(1).create();
   console.log('Instalado. E-mails novos serão enviados a cada minuto.');
@@ -93,16 +97,49 @@ function enviar(m) {
     })
   });
   if (resp.getResponseCode() === 200) {
-    // fora do horário do plantão o site ignora o e-mail; nesse caso não marca nada
-    if (!JSON.parse(resp.getContentText()).ignorado) { // também se duplicado
-      const thread = m.getThread();
-      if (thread.isInSpam()) thread.moveToInbox(); // virou pedido: tira do spam para não ser apagado em 30 dias
+    const resultado = JSON.parse(resp.getContentText());
+    const thread = m.getThread();
+    if (resultado.emRevisao || resultado.descartado) {
+      if (thread.isInSpam()) thread.moveToInbox();
+      thread.addLabel(rotulo(MARCADOR_REVISAO));
+    } else if (!resultado.ignorado) { // inclui mensagens que já viraram tarefa
+      if (thread.isInSpam()) thread.moveToInbox();
       thread.addLabel(rotulo(MARCADOR_SISTEMA));
+      const revisao = GmailApp.getUserLabelByName(MARCADOR_REVISAO);
+      if (revisao && thread.getLabels().some(l => l.getName() === MARCADOR_REVISAO)) thread.removeLabel(revisao);
     }
     return true;
   }
   console.error('Falha ao enviar "' + m.getSubject() + '": ' + resp.getResponseCode() + ' ' + resp.getContentText().slice(0, 300));
   return false;
+}
+
+function reprocessarEmailsAntigos() {
+  const eu = Session.getEffectiveUser().getEmail().toLowerCase();
+  const busca = '{in:inbox in:spam} -from:me -label:"No sistema" -label:"Fora do período"';
+  const maxPorExecucao = 50;
+  let total = 0;
+  while (true) {
+    const threads = GmailApp.search(busca, 0, 50);
+    if (!threads.length) break;
+    let enviados = 0;
+    for (const thread of threads) {
+      for (const m of thread.getMessages()) {
+        if (m.getFrom().toLowerCase().indexOf(eu) !== -1) continue;
+        if (!enviar(m)) {
+          console.error('Reprocessamento interrompido para tentar novamente na próxima execução.');
+          console.log(`${total} mensagem(ns) reprocessada(s).`);
+          return;
+        }
+        enviados++;
+      }
+      if (total + enviados >= maxPorExecucao) break;
+    }
+    if (!enviados) break;
+    total += enviados;
+    if (total >= maxPorExecucao) break;
+  }
+  console.log(`${total} mensagem(ns) reprocessada(s).${total >= maxPorExecucao ? ' Execute novamente para continuar.' : ''}`);
 }
 
 /**
@@ -129,6 +166,10 @@ function sincronizarMarcadores() {
     let thread;
     try { thread = GmailApp.getMessageById(item.gmailId).getThread(); } catch (e) { return; } // e-mail apagado
     const atuais = thread.getLabels().map(l => l.getName());
+    const sistema = GmailApp.getUserLabelByName(MARCADOR_SISTEMA);
+    if (!atuais.includes(MARCADOR_SISTEMA)) thread.addLabel(sistema || rotulo(MARCADOR_SISTEMA));
+    const revisao = GmailApp.getUserLabelByName(MARCADOR_REVISAO);
+    if (revisao && atuais.includes(MARCADOR_REVISAO)) thread.removeLabel(revisao);
     r.marcadores.forEach(nome => {
       if (nome !== item.marcador && atuais.indexOf(nome) !== -1) thread.removeLabel(rotulo(nome));
     });

@@ -1,7 +1,7 @@
 // Fonte: "Escala de Plantão - SEEU - Final de ano 2026/2027".
-// filas.json: cada região (núcleo) tem duas filas, x.1 e x.2. Por enquanto todas as comarcas estão na x.1;
-// quando a divisão for definida, mova os nomes para a x.2 correspondente. O site lê uma cópia em
-// public/filas.json (copiada no deploy). Ids iguais a validFila() em firestore.rules.
+// filas.json mantém cada comarca uma vez, na lista .1. A classificação por data encaminha para .1 ou .2;
+// as duas filas usam as mesmas comarcas. O site lê uma cópia em public/filas.json (copiada no deploy).
+// Ids iguais a validFila() em firestore.rules.
 const FILAS = require('./filas.json');
 
 // Outras formas de escrever a comarca.

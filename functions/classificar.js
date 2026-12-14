@@ -1,4 +1,5 @@
 const { FILAS, APELIDOS, SO_COM_CONTEXTO } = require('./nucleos');
+const { periodoPlantao } = require('./plantao');
 
 const norm = s => ` ${String(s || '')
   .normalize('NFD').replace(/[̀-ͯ]/g, '')
@@ -40,20 +41,23 @@ function buscar(texto, comContexto) {
 }
 
 /**
- * Decide o núcleo de um pedido a partir do assunto e do corpo do e-mail.
+ * Decide a fila do pedido pelo assunto, corpo e data de recebimento.
+ * `data` é o timestamp em milissegundos e determina o período `.1` ou `.2`.
  * Retorna { nucleo: fila 'I.1'…'VIII.2' | 'triagem' (sem classificação), comarca, via, candidatos, processo }.
  */
-function classificar({ assunto = '', corpo = '' }) {
+function classificar({ assunto = '', corpo = '', data = null }) {
+  const periodo = periodoPlantao(data) || 1;
+  const filaDoPeriodo = nucleo => `${nucleo.split('.')[0]}.${periodo}`;
   const processo = (`${assunto}\n${corpo}`.match(PROCESSO) || [''])[0];
   const comContexto = buscar(norm(`${assunto}\n${corpo}`), true);
   if (comContexto.length) {
     const melhor = comContexto[0];
-    return { nucleo: melhor.nucleo, comarca: melhor.comarca, via: 'contexto', candidatos: [], processo };
+    return { nucleo: filaDoPeriodo(melhor.nucleo), comarca: melhor.comarca, via: 'contexto', candidatos: [], processo };
   }
   for (const parte of [assunto, corpo]) {
     const achados = buscar(norm(parte), false);
     const nucleos = [...new Set(achados.map(a => a.nucleo))];
-    if (nucleos.length === 1) return { nucleo: nucleos[0], comarca: achados[0].comarca, via: 'nome', candidatos: [], processo };
+    if (nucleos.length === 1) return { nucleo: filaDoPeriodo(nucleos[0]), comarca: achados[0].comarca, via: 'nome', candidatos: [], processo };
     if (nucleos.length > 1) {
       return { nucleo: 'triagem', comarca: null, via: 'ambiguo', candidatos: [...new Set(achados.map(a => a.comarca))], processo };
     }

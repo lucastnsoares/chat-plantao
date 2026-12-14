@@ -1,4 +1,8 @@
-Quero um botão **"Abrir no SEEU"** em cada card de processo, ao lado do número do processo. Ao clicar, abre uma aba nova no SEEU (https://seeu.pje.jus.br) já com a vara (área de atuação) certa selecionada e com a capa do processo aberta. Cada card já traz a vara/comarca do processo.
+# Integração SEEU (inativa)
+
+O botão **"Abrir no SEEU"** foi removido do aplicativo. As informações abaixo documentam a implementação anterior; os arquivos de tokens e geração foram mantidos como referência, mas não são carregados pelo app.
+
+## Comportamento da implementação anterior
 
 Tudo abaixo foi testado no SEEU real em 16/11/2026 (SEEU v20.14.2), só com navegação.
 

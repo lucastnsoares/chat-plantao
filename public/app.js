@@ -4,7 +4,7 @@ import {
 } from 'https://www.gstatic.com/firebasejs/12.6.0/firebase-auth.js';
 import {
   getFirestore, connectFirestoreEmulator, doc, getDoc, setDoc, updateDoc, deleteDoc, collection, query, where,
-  orderBy, limitToLast, onSnapshot, writeBatch, serverTimestamp, Timestamp, arrayUnion
+  orderBy, limitToLast, onSnapshot, writeBatch, runTransaction, serverTimestamp, Timestamp, arrayUnion
 } from 'https://www.gstatic.com/firebasejs/12.6.0/firebase-firestore.js';
 import {
   getStorage, connectStorageEmulator, ref as storageRef, uploadBytesResumable, getBlob
@@ -34,36 +34,33 @@ const NUCLEOS = {
   VII: ['Governador Valadares - Vara de Execuções Criminais', 'Guanhães - 1ª Vara Cível, Criminal e de Execuções Penais'],
   VIII: ['Ribeirão das Neves - Vara de Execuções Criminais', 'Sabará - Vara Criminal']
 };
-const ESCALA = [['18/12', '28/12'], ['28/12', '08/01']]; // período de cada uma das duas varas acima
+const ESCALA = [
+  ['18/12/2026 às 18h', '28/12/2026 às 18h'],
+  ['28/12/2026 às 18h', '06/01/2027 (inclusive)']
+]; // período de cada uma das duas varas acima
+const PERIODOS = [
+  [new Date('2026-12-18T18:00:00-03:00'), new Date('2026-12-28T18:00:00-03:00')],
+  [new Date('2026-12-28T18:00:00-03:00'), new Date('2027-01-07T00:00:00-03:00')]
+];
 // Cada núcleo tem duas filas (regionais x.1 e x.2); ids iguais a validFila() em firestore.rules.
 const FILA_IDS = Object.keys(NUCLEOS).flatMap(n => [`${n}.1`, `${n}.2`]);
 // Comarcas de cada fila: cópia de functions/filas.json publicada no deploy.
 const COMARCAS = await fetch('filas.json').then(r => r.json()).catch(() => ({}));
-// Comarca → token _tj das varas do SEEU (a = regime aberto, f = fechado/semiaberto); gerado por seeu/gerar.py.
-const SEEU = await fetch('seeu.json').then(r => r.json()).catch(() => ({}));
 const numero = id => `${Object.keys(NUCLEOS).indexOf(id.split('.')[0]) + 1}.${id.split('.')[1]}`;
-const filaNome = id => (id === 'triagem' ? 'Sem classificação' : FILA_IDS.includes(id) ? `Regional ${numero(id)}` : `Regional ${id || '?'}`);
+const filaNome = id => (id === 'triagem' ? 'Sem classificação' : FILA_IDS.includes(id)
+  ? `Regional ${numero(id)} · ${id.endsWith('.1') ? '1º' : '2º'} período`
+  : `Regional ${id || '?'}`);
 function varaPlantonista(id) {
   const vara = NUCLEOS[String(id).split('.')[0]];
   if (!vara) return '';
-  const i = new Date() < new Date('2026-12-28T00:00:00-03:00') ? 0 : 1;
+  const i = String(id).endsWith('.2') ? 1 : 0;
   return `${vara[i]} (${ESCALA[i][0]} a ${ESCALA[i][1]})`;
 }
 const ROLES = { servidor: 'Servidor', assessor: 'Assessor', subgerencia: 'Subgerência', gerencia: 'Gerência' };
 const roleNome = r => ROLES[r] || 'Servidor';
 const classifica = () => ['gerencia', 'subgerencia'].includes(state.me?.role);
-const normSeeu = v => String(v || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
 const REGIMES = { aberto: 'Regime aberto', fechado: 'Fechado / semiaberto' };
-// Abre a capa do processo no SEEU já trocando para a vara da comarca/regime (sem vara conhecida, só a capa).
-function seeuUrl(processo, comarca, regime) {
-  const vara = SEEU[normSeeu(comarca)];
-  const tj = vara && (regime === 'aberto' ? vara.a || vara.f : vara.f || vara.a);
-  const p = new URLSearchParams();
-  if (tj) p.set('mainFrame', `/seeu/usuario/areaAtuacao.do?_tj=${tj}`);
-  p.set('userMainFrame', `/seeu/visualizacaoProcesso.do?actionType=visualizar&numeroUnico=${String(processo).replace(/\D/g, '')}`);
-  return `https://seeu.pje.jus.br/seeu/?${p}`;
-}
-// Comarcas oferecidas ao classificar: as da regional ou, enquanto a x.2 estiver vazia, as do núcleo inteiro.
+// A lista de comarcas é comum aos dois períodos; o sufixo da fila identifica o período.
 const comarcasDaFila = id => (COMARCAS[id]?.length ? COMARCAS[id]
   : [...(COMARCAS[`${id.split('.')[0]}.1`] || []), ...(COMARCAS[`${id.split('.')[0]}.2`] || [])]);
 const semAcento = v => String(v || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
@@ -85,6 +82,8 @@ const state = {
   users: new Map(),
   chats: new Map(),
   tasks: new Map(),
+  pendingEmails: new Map(),
+  reviewPeriods: new Map(),
   agrupadores: new Map(),
   messages: [],
   tab: 'regionais',
@@ -135,6 +134,12 @@ function initials(name) {
 }
 
 function toDate(ts) { return ts?.toDate ? ts.toDate() : (ts instanceof Date ? ts : null); }
+function periodoDaData(ts) {
+  const date = ts instanceof Date ? ts : (typeof ts === 'number' ? new Date(ts) : toDate(ts));
+  if (!date) return null;
+  const index = PERIODOS.findIndex(([ini, fim]) => date >= ini && date < fim);
+  return index < 0 ? null : index + 1;
+}
 function fmt(ts) {
   const d = toDate(ts);
   if (!d) return '';
@@ -285,6 +290,12 @@ function formatHistoryPerson(name, uid) {
 
 const taskOrigem = t => (t.origem === 'email' ? 'email' : t.origem === 'painel' ? 'painel' : (!t.origem || t.origem === 'chat') ? 'chat' : String(t.origem));
 const taskNucleo = t => (FILA_IDS.includes(t.nucleo) ? t.nucleo : 'triagem');
+const filaPeriodo = fila => {
+  const match = /\.([12])$/.exec(String(fila || ''));
+  return match ? Number(match[1]) : null;
+};
+const taskPeriodo = task => filaPeriodo(task.nucleo)
+  || ([1, 2].includes(Number(task.periodo)) ? Number(task.periodo) : periodoDaData(task.email?.recebidoEm || task.createdAt));
 const taskPainel = t => (t.painel === 'assessores' ? 'assessores' : 'servidores');
 const DEFAULT_EMAIL_TITLE = 'Demanda recebida por e-mail';
 function taskTitle(t) {
@@ -376,10 +387,12 @@ function origemInfo(t) {
   }
   return { label: o, icon: 'label', cls: 'orig-other' };
 }
-const allTasks = () => [...state.tasks.values()];
+const allStoredTasks = () => [...state.tasks.values()];
+const allTasks = () => allStoredTasks().filter(t => !t.archivedAt);
+const archivedTasks = () => allStoredTasks().filter(t => Boolean(t.archivedAt));
 const isOpen = t => t.status === 'pendente' || t.status === 'andamento';
 const myOpenTasks = () => allTasks().filter(t => isOpen(t) && t.assigneeId === state.uid);
-const visibleFilaIds = () => FILA_IDS.filter(id => id.endsWith('.1') || (COMARCAS[id]?.length > 0) || allTasks().some(t => taskNucleo(t) === id));
+const visibleFilaIds = () => FILA_IDS;
 const filaAll = (fila, painel = 'servidores') => allTasks().filter(t => {
   if (fila === 'meus') {
     if (state.meusScope === 'pedidas') return t.requesterId === state.uid;
@@ -401,7 +414,7 @@ function userWorkload(uid) {
   let open = 0;
   let total = 0;
   let lastAt = 0;
-  for (const t of state.tasks.values()) {
+  for (const t of allTasks()) {
     if (t.assigneeId !== uid || t.status === 'cancelada') continue;
     total++;
     if (isOpen(t)) open++;
@@ -418,7 +431,7 @@ function userAssessorRegionais(u) {
 const isRestrictedAssessor = () => state.me?.role === 'assessor';
 const myAssessorRegionais = () => userAssessorRegionais(state.me);
 function canActOnTask(task) {
-  if (!task) return false;
+  if (!task || task.archivedAt) return false;
   if (classifica()) return true;
   if (taskPainel(task) === 'assessores') {
     if (state.me?.role !== 'assessor' || !myAssessorRegionais().includes(taskNucleo(task))) return false;
@@ -428,7 +441,7 @@ function canActOnTask(task) {
   return !task.assigneeId || task.assigneeId === state.uid;
 }
 function canEditTask(task) {
-  if (!task || !isOpen(task)) return false;
+  if (!task || task.archivedAt || !isOpen(task)) return false;
   if (classifica()) return true;
   if (taskOrigem(task) === 'painel' && task.requesterId === state.uid && (!task.assigneeId || task.assigneeId === state.uid)) return true;
   if (taskOrigem(task) === 'chat' && task.assigneeId === state.uid) return true;
@@ -559,6 +572,10 @@ async function createTask(form) {
     return false;
   }
   const nucleo = FILA_IDS.includes(data.fila) ? data.fila : 'triagem';
+  if (painel === 'assessores' && nucleo === 'triagem') {
+    toast('Escolha a regional para enviar à assessoria.');
+    return false;
+  }
   const comarca = nucleo === 'triagem' ? '' : (data.comarca || '').trim();
   const isChat = Boolean(chatId);
   const origem = isChat ? 'chat' : 'painel';
@@ -569,7 +586,7 @@ async function createTask(form) {
   const tipo = agrupador;
   const processo = data.processo.trim();
   const payload = {
-    origem, painel, chatId: chatId || null, members, nucleo, comarca, processo, tipo, agrupador,
+    origem, painel, chatId: chatId || null, members, nucleo, periodo: filaPeriodo(nucleo) || periodoDaData(Date.now()), comarca, processo, tipo, agrupador,
     descricao: data.descricao.trim(), prioridade: data.prioridade,
     requesterId: state.uid, requesterName: state.me.name,
     assigneeId: assignee ? assignee.id : null, assigneeName: assignee?.name || null,
@@ -590,14 +607,17 @@ async function createTask(form) {
 
 async function taskAction(taskId, action, note = '', nucleo = null) {
   const task = state.tasks.get(taskId);
-  if (!task) return;
+  if (!task || task.archivedAt) return;
   if (action === 'assumir' && !taskAgrupador(task)) {
     openAssuntoDialog(taskId, 'assumir');
     return;
   }
   const at = Timestamp.now();
   const entry = { uid: state.uid, name: state.me.name, action, at, ...(note ? { note } : {}), ...(nucleo ? { para: nucleo } : {}) };
-  const update = { history: arrayUnion(entry), updatedAt: serverTimestamp(), ...(nucleo ? { nucleo } : {}) };
+  const update = {
+    history: arrayUnion(entry), updatedAt: serverTimestamp(),
+    ...(nucleo ? { nucleo, periodo: filaPeriodo(nucleo) || taskPeriodo(task) } : {})
+  };
   if (note) update.notes = arrayUnion({ uid: state.uid, name: state.me.name, text: note, at });
   if (action === 'assumir') {
     update.assigneeId = state.uid;
@@ -627,19 +647,6 @@ function stepper(status) {
       <span>${STATUS[step].label}</span></li>`).join('')}</ol>`;
 }
 
-function seeuMarkup(task) {
-  const vara = SEEU[normSeeu(task.comarca)];
-  const link = (regime, label, extra = '') => `<a href="${esc(seeuUrl(task.processo, task.comarca, regime))}" target="_blank" rel="noopener" ${extra}>${label}</a>`;
-  if (!vara || task.regime) {
-    const title = vara ? `Troca a vara do SEEU para ${task.comarca} · ${REGIMES[task.regime]} e abre o processo` : 'Abre a capa do processo no SEEU (sem trocar a vara)';
-    return link(task.regime, '<span class="material-icons-outlined">open_in_new</span>Abrir no SEEU', `class="btn-seeu" title="${esc(title)}"`);
-  }
-  const opcao = (regime, label, salva) => link(regime, label, `data-action="seeu-regime" data-task-id="${esc(task.id)}" data-regime="${salva || ''}"`);
-  return `<details class="seeu-menu"><summary class="btn-seeu" title="Troca a vara do SEEU para a vara deste processo"><span class="material-icons-outlined">open_in_new</span>Abrir no SEEU<span class="material-icons-outlined">expand_more</span></summary>
-    <div class="seeu-pop"><span>Regime do processo em ${esc(task.comarca)}:</span>
-      ${opcao('aberto', 'Aberto', 'aberto')}${opcao('fechado', 'Fechado / semiaberto', 'fechado')}${opcao('fechado', 'Não sei (abre no fechado)')}</div></details>`;
-}
-
 function taskCard(task, { showChat = false, inModal = false, contextPainel = null, contextFila = null } = {}) {
   if (!task) return '<div class="task-card loading">Carregando solicitação…</div>';
   const s = taskDisplayStatus(task);
@@ -654,8 +661,8 @@ function taskCard(task, { showChat = false, inModal = false, contextPainel = nul
   const painel = taskPainel(task);
   const ag = taskAgrupador(task);
   const despacho = painel === 'servidores' ? lastDespachoInfo(task) : null;
-  const canForward = painel === 'servidores' && isOpen(task) && (canAssume || classifica());
-  const canDespachar = painel === 'assessores' && isOpen(task) && ((state.me?.role === 'assessor' && canAct && canAssume) || classifica());
+  const canForward = !task.archivedAt && painel === 'servidores' && isOpen(task) && (canAssume || classifica());
+  const canDespachar = !task.archivedAt && painel === 'assessores' && isOpen(task) && ((state.me?.role === 'assessor' && canAct && canAssume) || classifica());
   const mail = task.email || {};
   const notes = task.notes || [];
   const history = task.history || [];
@@ -669,6 +676,7 @@ function taskCard(task, { showChat = false, inModal = false, contextPainel = nul
     topBadges.push('<span class="panel-tag panel-despachada"><span class="material-icons-outlined">fact_check</span>Retorno da assessoria</span>');
   }
   if (task.prioridade === 'urgente') topBadges.push('<span class="urgent-tag">Urgente</span>');
+  if (task.archivedAt) topBadges.push(`<span class="panel-tag">${task.archiveReason === 'demandas_de_teste' ? 'Arquivada · teste' : 'Arquivada'}</span>`);
   if (ag && ag !== displayTitle) topBadges.push(`<span class="agrupador-tag"><span class="material-icons-outlined">workspaces</span>${esc(ag)}</span>`);
 
   // Sublinha discreta de contexto
@@ -711,17 +719,20 @@ function taskCard(task, { showChat = false, inModal = false, contextPainel = nul
     menuItems.push(`<button type="button" data-action="edit-task" data-task-id="${esc(task.id)}"><span class="material-icons-outlined">edit</span>Editar demanda</button>`);
   }
   if (canAct) {
-    menuItems.push(`<button type="button" data-action="task" data-act="nota" data-task-id="${esc(task.id)}"><span class="material-icons-outlined">add_comment</span>Adicionar observação</button>`);
+    primaryBtns.push(`<button type="button" class="btn-secondary" data-action="task" data-act="nota" data-task-id="${esc(task.id)}"><span class="material-icons-outlined">add_comment</span>Adicionar observação</button>`);
   }
   if (isOpen(task) && canAct) {
     const isUrg = task.prioridade === 'urgente';
     menuItems.push(`<button type="button" data-action="toggle-urgente" data-task-id="${esc(task.id)}"><span class="material-icons-outlined">${isUrg ? 'low_priority' : 'priority_high'}</span>${isUrg ? 'Remover urgência' : 'Marcar como urgente'}</button>`);
   }
-  if (isOpen(task) && classifica()) {
+  if (isOpen(task) && classifica() && !task.archivedAt) {
     menuItems.push(`<button type="button" data-action="designar" data-task-id="${esc(task.id)}"><span class="material-icons-outlined">assignment_ind</span>${task.assigneeId ? 'Reatribuir responsável' : 'Designar responsável'}</button>`);
   }
-  if (classifica()) {
-    menuItems.push(`<button type="button" data-action="classificar" data-task-id="${esc(task.id)}"><span class="material-icons-outlined">place</span>${nucleo === 'triagem' ? 'Atribuir regional' : 'Mudar regional'}</button>`);
+  if (classifica() && !task.archivedAt) {
+    primaryBtns.push(`<button type="button" class="btn-secondary" data-action="classificar" data-task-id="${esc(task.id)}"><span class="material-icons-outlined">place</span>${nucleo === 'triagem' ? 'Atribuir regional' : 'Alterar regional'}</button>`);
+  }
+  if (state.me?.role === 'gerencia' && !task.archivedAt) {
+    menuItems.push(`<button type="button" data-action="open-archive" data-task-id="${esc(task.id)}"><span class="material-icons-outlined">archive</span>Arquivar demanda</button>`);
   }
   if (!inModal) {
     menuItems.push(`<button type="button" data-action="open-detail" data-task-id="${esc(task.id)}"><span class="material-icons-outlined">open_in_full</span>Ver detalhes completos</button>`);
@@ -778,7 +789,7 @@ function taskCard(task, { showChat = false, inModal = false, contextPainel = nul
       </div>
       ${task.processo ? `<div class="tc-proc-bar"><button type="button" class="task-proc" data-action="copy" data-copy="${esc(task.processo)}" title="Copiar número do processo">
         <span class="material-icons-outlined">content_copy</span>${esc(task.processo)}
-      </button>${seeuMarkup(task)}</div>` : ''}
+      </button></div>` : ''}
       ${task.descricao ? `<p class="tc-desc ${inModal ? '' : 'clamped'}">${esc(task.descricao)}</p>` : ''}
       ${despacho && isOpen(task) ? `<p class="task-hint despacho-hint"><span class="material-icons-outlined">gavel</span>Retorno da assessoria por ${esc(formatHistoryPerson(despacho.name, despacho.uid))}${despacho.note ? `: “${esc(despacho.note)}”` : ' — pronta para cumprimento na regional.'}</p>` : ''}
       ${task.status === 'pendente' && task.assigneeId === state.uid ? '<p class="task-hint assigned-hint"><span class="material-icons-outlined">assignment_ind</span>Designada para você — clique em Assumir para iniciar.</p>' : ''}
@@ -881,7 +892,7 @@ function threadMarkup() {
   const chatId = state.chatId;
   const otherTag = chatId === 'geral' ? '' : userEtiqueta(otherUid(chatId));
   const sub = chatId === 'geral' ? 'Todos os participantes aprovados' : (otherTag || 'Conversa individual');
-  const openTasks = [...state.tasks.values()].filter(t => t.chatId === chatId && isOpen(t)).length;
+  const openTasks = allTasks().filter(t => t.chatId === chatId && isOpen(t)).length;
   return `
     <header class="thread-header">
       ${avatar(chatId)}
@@ -1526,6 +1537,9 @@ function agrupadoresMarkup() {
 function adminMarkup() {
   if (state.adminFilter === 'agrupadores' && state.me?.role === 'gerencia') return agrupadoresMarkup();
   if (state.adminFilter === 'distribuicao' || state.me?.role !== 'gerencia') return distribuicaoMarkup();
+  if (state.adminFilter === 'emails-fora-periodo') return emailReviewMarkup();
+  if (state.adminFilter === 'relatorios') return reportMarkup();
+  if (state.adminFilter === 'arquivadas') return archivedMarkup();
   const statusTab = ['pendente', 'aprovado', 'recusado'].includes(state.adminFilter) ? state.adminFilter : 'pendente';
   const allUsers = [...state.users.values()];
   const countPend = allUsers.filter(u => u.status === 'pendente').length;
@@ -1550,7 +1564,7 @@ function adminMarkup() {
         <div>
           <span class="section-label">Gerência · Pessoas e acessos</span>
           <h2>Usuários do plantão</h2>
-          <p>Aprove ou recuse novos acessos, defina o cargo, a etiqueta de identificação e as regionais de atuação dos assessores.</p>
+          <p>Aprove ou recuse acessos e atribua as regionais dos assessores por período: .1 = 18/12/2026 às 18h–28/12 às 18h; .2 = 28/12 às 18h–06/01/2027 (inclusive). Demandas abertas permanecem na fila original; a gerência acompanha os dois períodos.</p>
         </div>
       </header>
       <div class="overview-panel-tabs" role="tablist" aria-label="Status dos usuários">
@@ -1752,6 +1766,27 @@ function renderSidebar() {
         title: 'Assuntos', preview: `${ativosAg} ativo(s)`,
         active: state.adminFilter === 'agrupadores'
       }));
+      items.push('<div class="sidebar-section-label">Demandas</div>');
+      const emailsPendentes = [...state.pendingEmails.values()].filter(email => email.status === 'pendente').length;
+      items.push(sideItem({
+        action: 'admin-filter', attrs: 'data-filter="emails-fora-periodo"',
+        icon: '<span class="material-icons-outlined">mark_email_unread</span>', iconClass: 'supervision',
+        title: 'E-mails fora do período', preview: `${emailsPendentes} aguardando análise`,
+        badge: emailsPendentes, unread: emailsPendentes > 0, active: state.adminFilter === 'emails-fora-periodo'
+      }));
+      items.push(sideItem({
+        action: 'admin-filter', attrs: 'data-filter="relatorios"',
+        icon: '<span class="material-icons-outlined">assessment</span>', iconClass: 'group',
+        title: 'Relatórios', preview: 'Recebidas e concluídas por período',
+        active: state.adminFilter === 'relatorios'
+      }));
+      const arquivadas = archivedTasks().length;
+      items.push(sideItem({
+        action: 'admin-filter', attrs: 'data-filter="arquivadas"',
+        icon: '<span class="material-icons-outlined">inventory_2</span>', iconClass: 'group',
+        title: 'Arquivadas', preview: `${arquivadas} demanda(s)`,
+        active: state.adminFilter === 'arquivadas'
+      }));
     } else {
       items.push('<div class="sidebar-section-label">Configurações do plantão</div>');
     }
@@ -1814,6 +1849,157 @@ function renderDetailDialog() {
   const body = $('#task-detail-body');
   body.innerHTML = taskCard(task, { showChat: Boolean(task.chatId), inModal: true });
   hydrateImages(body);
+}
+
+function emailReviewMarkup() {
+  const emails = [...state.pendingEmails.values()]
+    .filter(email => email.status === 'pendente')
+    .sort((a, b) => (toDate(b.recebidoEm)?.getTime() || 0) - (toDate(a.recebidoEm)?.getTime() || 0));
+  return `<div class="new-view">
+    <header class="view-heading">
+      <span class="brand-mark"><span class="material-icons-outlined">mark_email_unread</span></span>
+      <div><span class="section-label">Gerência · Revisão</span><h2>E-mails fora do período (${emails.length})</h2>
+        <p>Analise o conteúdo e os anexos antes de importar. Escolha o período/fila de destino; a importação cria a demanda nos painéis.</p></div>
+    </header>
+    ${emails.length ? `<div class="review-email-list">${emails.map(email => {
+      const period = state.reviewPeriods.get(email.id) || null;
+      const suggestion = email.comarcaSugerida ? `Sugestão de comarca: ${esc(email.comarcaSugerida)}` : '';
+      return `<article class="review-email-card">
+        <div class="review-email-head"><div><strong>${esc(email.assunto || '(sem assunto)')}</strong>
+          <span>${esc(email.de || 'Remetente desconhecido')} · ${esc(fmtFull(email.recebidoEm))}</span></div>
+          <span class="status-pill st-pendente">Aguardando análise</span></div>
+        ${suggestion ? `<p class="review-email-suggestion">${suggestion}</p>` : ''}
+        <details class="review-email-body"><summary>Ver mensagem completa</summary><pre>${esc(email.corpo || '(sem texto)')}</pre></details>
+        ${(email.anexos || []).map(file => `<button type="button" class="file-chip" data-action="open-file" data-path="${esc(file.path)}" data-name="${esc(file.name)}" data-type="${esc(file.contentType)}">
+          <span class="material-icons-outlined">${file.contentType === 'application/pdf' ? 'picture_as_pdf' : 'attach_file'}</span>
+          <span><strong>${esc(file.name)}</strong><small>${fmtSize(file.size)}</small></span><span class="material-icons-outlined">open_in_new</span></button>`).join('')}
+        <div class="review-email-actions">
+          <label class="form-field"><span>Período/fila ao importar</span>
+            <select data-change="review-period" data-id="${esc(email.id)}">
+              <option value="" disabled ${period ? '' : 'selected'}>Selecione o período…</option>
+              <option value="1" ${period === 1 ? 'selected' : ''}>1º período · 18/12 a 28/12</option>
+              <option value="2" ${period === 2 ? 'selected' : ''}>2º período · 28/12 a 06/01</option>
+            </select></label>
+          <button type="button" class="btn-primary" data-action="import-review-email" data-id="${esc(email.id)}" ${period ? '' : 'disabled'}><span class="material-icons-outlined">move_to_inbox</span>Importar como demanda</button>
+          <button type="button" class="btn-danger-soft" data-action="discard-review-email" data-id="${esc(email.id)}"><span class="material-icons-outlined">delete_outline</span>Descartar</button>
+        </div>
+      </article>`;
+    }).join('')}</div>` : '<div class="empty-list"><div><span class="material-icons-outlined">mark_email_read</span><strong>Nenhum e-mail aguardando análise</strong><p>Novas mensagens recebidas fora do período aparecerão aqui.</p></div></div>'}
+  </div>`;
+}
+
+function reportMarkup() {
+  const tasks = allStoredTasks().filter(task => task.archiveReason !== 'demandas_de_teste');
+  const periods = [
+    { id: 1, title: '1º período · 18/12 a 28/12' },
+    { id: 2, title: '2º período · 28/12 a 06/01' },
+    { id: null, title: 'Sem período definido' }
+  ];
+  const rows = periods.map(period => {
+    const matched = tasks.filter(task => taskPeriodo(task) === period.id);
+    return { ...period, received: matched.length, completed: matched.filter(task => task.status === 'concluida').length };
+  });
+  const total = {
+    received: rows.reduce((sum, row) => sum + row.received, 0),
+    completed: rows.reduce((sum, row) => sum + row.completed, 0)
+  };
+  return `<div class="new-view">
+    <header class="view-heading">
+      <span class="brand-mark"><span class="material-icons-outlined">assessment</span></span>
+      <div><span class="section-label">Gerência · Indicadores</span><h2>Relatórios de demandas</h2>
+        <p>Contagem de demandas de e-mail, chat e painéis por período/fila. Arquivadas como “Demandas de teste” são excluídas; as demais permanecem nas estatísticas.</p></div>
+    </header>
+    <div class="report-table-wrap"><table class="report-table">
+      <thead><tr><th>Período</th><th>Recebidas</th><th>Concluídas</th></tr></thead>
+      <tbody>${rows.map(row => `<tr><th>${esc(row.title)}</th><td>${row.received}</td><td>${row.completed}</td></tr>`).join('')}
+      <tr class="report-total"><th>Total</th><td>${total.received}</td><td>${total.completed}</td></tr></tbody>
+    </table></div>
+  </div>`;
+}
+
+function archivedMarkup() {
+  const tasks = archivedTasks().sort((a, b) =>
+    (toDate(b.archivedAt)?.getTime() || 0) - (toDate(a.archivedAt)?.getTime() || 0));
+  return `<div class="new-view">
+    <header class="view-heading">
+      <span class="brand-mark"><span class="material-icons-outlined">inventory_2</span></span>
+      <div><span class="section-label">Gerência · Arquivo</span><h2>Demandas arquivadas (${tasks.length})</h2>
+        <p>Demandas arquivadas saem dos painéis ativos. Você pode restaurá-las para que voltem a aparecer.</p></div>
+    </header>
+    ${tasks.length ? `<div class="admin-user-list">${tasks.map(task => `<div class="archived-task-card">
+      ${taskCard(task)}
+      <p class="archive-reason">Motivo: <strong>${task.archiveReason === 'demandas_de_teste' ? 'Demandas de teste' : 'Demandas finalizadas'}</strong> · Arquivada ${esc(fmtFull(task.archivedAt))}</p>
+      <button type="button" class="btn-secondary" data-action="restore-task" data-task-id="${esc(task.id)}"><span class="material-icons-outlined">unarchive</span>Restaurar demanda</button>
+    </div>`).join('')}</div>` : '<div class="empty-list"><div><span class="material-icons-outlined">inventory_2</span><strong>Nenhuma demanda arquivada</strong></div></div>'}
+  </div>`;
+}
+
+async function importarEmailPendente(id) {
+  const email = state.pendingEmails.get(id);
+  if (state.me?.role !== 'gerencia' || !email || email.status !== 'pendente') return;
+  const periodo = Number(state.reviewPeriods.get(id));
+  if (![1, 2].includes(periodo)) throw new Error('Selecione um período válido.');
+  const taskId = `email_${email.gmailId}`;
+  const taskRef = doc(db, 'tasks', taskId);
+  const emailRef = doc(db, 'emailsForaPeriodo', id);
+  const nucleoBase = FILA_IDS.includes(email.nucleoSugerido) ? email.nucleoSugerido.split('.')[0] : null;
+  const nucleo = nucleoBase ? `${nucleoBase}.${periodo}` : 'triagem';
+  const at = Timestamp.now();
+  const recebidaEm = email.recebidoEm || at;
+  const payload = {
+    origem: 'email', chatId: null, members: [], nucleo, periodo,
+    comarca: nucleo === 'triagem' ? '' : (email.comarcaSugerida || ''),
+    classificacao: email.nucleoSugerido === 'triagem' ? 'revisao-gerencial' : 'comarca',
+    candidatos: email.candidatos || [], processo: email.processoSugerido || '',
+    tipo: 'Demanda recebida por e-mail', descricao: '', prioridade: 'normal',
+    email: {
+      de: email.de || '', assunto: email.assunto || '', corpo: email.corpo || '',
+      recebidoEm: recebidaEm, anexos: email.anexos || [], gmailId: email.gmailId
+    },
+    requesterId: null, requesterName: String(email.de || '').replace(/<.*>/, '').trim() || email.de || '',
+    assigneeId: null, assigneeName: null, status: 'pendente', notes: [],
+    history: [
+      { uid: 'email', name: 'E-mail', action: 'recebido', at: recebidaEm },
+      { uid: state.uid, name: state.me.name, action: 'importado', at, note: `${periodo}º período` }
+    ],
+    createdAt: serverTimestamp(), updatedAt: serverTimestamp()
+  };
+  await runTransaction(db, async transaction => {
+    const [reviewSnap, taskSnap] = await Promise.all([transaction.get(emailRef), transaction.get(taskRef)]);
+    if (!reviewSnap.exists() || reviewSnap.data().status !== 'pendente') {
+      throw new Error('Este e-mail já foi analisado ou não está mais aguardando revisão.');
+    }
+    if (taskSnap.exists()) throw new Error('Já existe uma demanda criada para este e-mail.');
+    transaction.set(taskRef, payload);
+    transaction.update(emailRef, {
+      status: 'importado', periodo, taskId, reviewedBy: state.uid, reviewedAt: serverTimestamp()
+    });
+  });
+  toast(`E-mail importado para o ${periodo}º período`);
+}
+
+async function arquivarDemanda(taskId, motivo) {
+  const task = state.tasks.get(taskId);
+  if (state.me?.role !== 'gerencia' || !task || task.archivedAt) return;
+  if (!['demandas_de_teste', 'demandas_finalizadas'].includes(motivo)) throw new Error('Motivo de arquivamento inválido.');
+  const labels = { demandas_de_teste: 'Demandas de teste', demandas_finalizadas: 'Demandas finalizadas' };
+  await updateDoc(doc(db, 'tasks', taskId), {
+    archivedAt: serverTimestamp(), archiveReason: motivo, archivedBy: state.uid,
+    history: arrayUnion({ uid: state.uid, name: state.me.name, action: 'arquivar', at: Timestamp.now(), note: labels[motivo] }),
+    updatedAt: serverTimestamp()
+  });
+  toast('Demanda arquivada');
+}
+
+async function restaurarDemanda(taskId) {
+  const task = state.tasks.get(taskId);
+  if (state.me?.role !== 'gerencia' || !task?.archivedAt) return;
+  await updateDoc(doc(db, 'tasks', taskId), {
+    archivedAt: null, archiveReason: null, archivedBy: null,
+    history: arrayUnion({ uid: state.uid, name: state.me.name, action: 'desarquivar', at: Timestamp.now() }),
+    updatedAt: serverTimestamp()
+  });
+  toast('Demanda restaurada aos painéis');
 }
 
 function openTaskDetail(taskId) {
@@ -1964,6 +2150,12 @@ function boot() {
     state.agrupadores = new Map(snap.docs.map(d => [d.id, snapData(d)]));
     renderAll();
   }, e => fail(e, 'carregar os assuntos'));
+  if (state.me?.role === 'gerencia') {
+    onSnapshot(collection(db, 'emailsForaPeriodo'), snap => {
+      state.pendingEmails = new Map(snap.docs.map(d => [d.id, snapData(d)]));
+      renderAll();
+    }, e => fail(e, 'carregar e-mails fora do período'));
+  }
 
   let firstChats = true;
   const onChats = snap => {
@@ -2232,7 +2424,8 @@ async function classificarTask(form) {
   const willAssign = Boolean(chosen && chosen.id !== (task.assigneeId || null));
   const histEntries = [{ uid: state.uid, name: state.me.name, action: 'mover', at, para: fila, comarca }];
   const update = {
-    nucleo: fila, comarca, regime: regime === 'nao-sei' ? null : regime, updatedAt: serverTimestamp()
+    nucleo: fila, periodo: filaPeriodo(fila) || taskPeriodo(task),
+    comarca, regime: regime === 'nao-sei' ? null : regime, updatedAt: serverTimestamp()
   };
   if (willAssign) {
     update.assigneeId = chosen.id;
@@ -2555,6 +2748,20 @@ function refreshTaskAssignees() {
   if (prev && [...select.options].some(o => o.value === prev)) select.value = prev;
 }
 
+// Para a Assessoria a regional é obrigatória; na Secretaria a demanda pode nascer sem regional (triagem).
+function fillTaskFilas(painel, selected) {
+  const sel = $('#task-fila');
+  const isAss = painel === 'assessores';
+  const allowed = isAss && isRestrictedAssessor() ? myAssessorRegionais() : FILA_IDS;
+  const pre = allowed.includes(selected) ? selected : '';
+  sel.required = isAss;
+  $('#task-fila-label').textContent = isAss ? 'Regional *' : 'Regional';
+  sel.innerHTML = (isAss
+    ? `<option value="" disabled ${pre ? '' : 'selected'}>${allowed.length ? 'Escolha a regional…' : 'Nenhuma regional atribuída'}</option>`
+    : `<option value="triagem" ${pre ? '' : 'selected'}>Sem regional (triagem)</option>`)
+    + allowed.map(id => `<option value="${id}" ${id === pre ? 'selected' : ''}>${filaNome(id)} · Núcleo ${id.split('.')[0]}</option>`).join('');
+}
+
 function openTaskDialog({ chatId = null, defaultFila = 'triagem', defaultPainel = 'servidores' } = {}) {
   state.newTaskChatId = chatId;
   const form = $('#task-form');
@@ -2566,13 +2773,9 @@ function openTaskDialog({ chatId = null, defaultFila = 'triagem', defaultPainel 
   painelSel.value = painel;
   painelSel.disabled = isPrivateDm || lockAssessor;
   refreshTaskDialogHeader(painel);
-  const allowedFilas = lockAssessor ? myAssessorRegionais() : FILA_IDS;
-  const preFila = allowedFilas.includes(defaultFila) ? defaultFila : (lockAssessor ? (allowedFilas[0] || 'triagem') : 'triagem');
-  $('#task-fila').innerHTML = (lockAssessor
-    ? (allowedFilas.length ? '' : '<option value="triagem" selected>Nenhuma regional atribuída</option>')
-    : `<option value="triagem" ${preFila === 'triagem' ? 'selected' : ''}>Sem regional (triagem)</option>`)
-    + allowedFilas.map(id => `<option value="${id}" ${id === preFila ? 'selected' : ''}>${filaNome(id)} · Núcleo ${id.split('.')[0]}</option>`).join('');
-  fillTaskComarcas(preFila);
+  const myRegs = myAssessorRegionais();
+  fillTaskFilas(painel, lockAssessor && !myRegs.includes(defaultFila) ? myRegs[0] : defaultFila);
+  fillTaskComarcas($('#task-fila').value);
   $('#task-assignee').value = '';
   refreshTaskAssignees();
   $('#task-dialog').showModal();
@@ -2589,6 +2792,9 @@ function fillTransferComarcas(fila, selected = '') {
   el.innerHTML = '<option value="">Opcional…</option>' + comarcasDaFila(fila).map(c => `<option ${c === selected ? 'selected' : ''}>${esc(c)}</option>`).join('');
 }
 
+// Quem envia à Assessoria define a regional; na devolução, só gerência/subgerência pode trocá-la.
+const canPickTransferRegion = isDesp => (isDesp ? classifica() : !isRestrictedAssessor());
+
 function openTransferDialog(taskId, mode) {
   const task = state.tasks.get(taskId);
   if (!task || !isOpen(task)) return;
@@ -2597,7 +2803,7 @@ function openTransferDialog(taskId, mode) {
   const form = $('#transfer-form');
   form.reset();
   const isDesp = mode === 'despachar';
-  const canPickRegion = isDesp && classifica();
+  const canPickRegion = canPickTransferRegion(isDesp);
   const curFila = taskNucleo(task);
   $('#transfer-icon').textContent = isDesp ? 'send' : 'gavel';
   $('#transfer-kicker').textContent = isDesp ? 'Retorno à Secretaria' : 'Encaminhamento · Painel Assessoria';
@@ -2613,11 +2819,12 @@ function openTransferDialog(taskId, mode) {
   $('#transfer-submit').disabled = !isDesp && !agOk;
   $('#transfer-prioridade').value = task.prioridade === 'urgente' ? 'urgente' : 'normal';
   $('#transfer-fila-row').hidden = !canPickRegion;
+  $('#transfer-fila-label').textContent = isDesp ? 'Regional de destino *' : 'Regional *';
   const filaSel = $('#transfer-fila');
   filaSel.required = canPickRegion;
   if (canPickRegion) {
     const pre = FILA_IDS.includes(curFila) ? curFila : '';
-    filaSel.innerHTML = `<option value="" disabled ${pre ? '' : 'selected'}>Escolha a regional de destino…</option>`
+    filaSel.innerHTML = `<option value="" disabled ${pre ? '' : 'selected'}>Escolha a regional…</option>`
       + FILA_IDS.map(id => `<option value="${id}" ${id === pre ? 'selected' : ''}>${filaNome(id)} · Núcleo ${id.split('.')[0]}</option>`).join('');
     fillTransferComarcas(pre, task.comarca || '');
   } else {
@@ -2639,7 +2846,7 @@ async function submitTransfer(form) {
   const note = (data.note || '').trim();
   const at = Timestamp.now();
   const isDesp = mode === 'despachar';
-  const canPickRegion = isDesp && classifica();
+  const canPickRegion = canPickTransferRegion(isDesp);
   const nextPainel = isDesp ? 'servidores' : 'assessores';
   const curAg = taskAgrupador(task);
   const nextAg = (data.agrupador || '').trim();
@@ -2647,15 +2854,19 @@ async function submitTransfer(form) {
     toast('Selecione um assunto para enviar à assessoria.');
     return false;
   }
+  const nextFila = canPickRegion ? (data.fila || '') : taskNucleo(task);
+  if ((canPickRegion || !isDesp) && !FILA_IDS.includes(nextFila)) {
+    toast(isDesp ? 'Escolha a regional de destino.' : 'Escolha a regional para enviar à assessoria.');
+    return false;
+  }
   const agChanged = nextAg !== curAg;
   const syncTipo = agChanged && nextAg && taskOrigem(task) !== 'email';
   const nextPrio = data.prioridade === 'urgente' ? 'urgente' : 'normal';
   const prioChanged = nextPrio !== (task.prioridade || 'normal');
-  const nextFila = canPickRegion && FILA_IDS.includes(data.fila) ? data.fila : taskNucleo(task);
   const nextComarca = canPickRegion ? (data.comarca || '').trim() : (task.comarca || '');
   const entry = {
     uid: state.uid, name: state.me.name, action: mode, at,
-    ...(isDesp ? { para: nextFila, ...(nextComarca ? { comarca: nextComarca } : {}) } : {}),
+    para: nextFila, ...(nextComarca ? { comarca: nextComarca } : {}),
     ...(agChanged ? { deAgrupador: curAg, paraAgrupador: nextAg } : {}),
     ...(prioChanged ? { prioridade: nextPrio } : {}),
     ...(note ? { note } : {})
@@ -2674,6 +2885,7 @@ async function submitTransfer(form) {
   };
   if (canPickRegion) {
     update.nucleo = nextFila;
+    update.periodo = filaPeriodo(nextFila) || taskPeriodo(task);
     update.comarca = nextComarca;
   }
   const batch = writeBatch(db);
@@ -2682,12 +2894,12 @@ async function submitTransfer(form) {
     const proc = task.processo ? ` · Proc. ${task.processo}` : '';
     const text = isDesp
       ? `${state.me.name} despachou “${task.tipo}”${proc} para ${filaNome(nextFila)}${nextComarca ? ` · ${nextComarca}` : ''}${note ? ` — ${note}` : ''}`
-      : `${state.me.name} encaminhou “${task.tipo}”${proc} para o painel da Assessoria${note ? ` — ${note}` : ''}`;
+      : `${state.me.name} encaminhou “${task.tipo}”${proc} para o painel da Assessoria · ${filaNome(nextFila)}${nextComarca ? ` · ${nextComarca}` : ''}${note ? ` — ${note}` : ''}`;
     await sendMessage(task.chatId, { kind: 'system', taskId: task.id, action: mode, text: text.slice(0, 4000) }, batch);
   } else {
     await batch.commit();
   }
-  return isDesp ? `Demanda devolvida para ${filaNome(nextFila)}` : 'Demanda encaminhada ao painel da Assessoria';
+  return isDesp ? `Demanda devolvida para ${filaNome(nextFila)}` : `Demanda encaminhada à Assessoria · ${filaNome(nextFila)}`;
 }
 
 function fillEditTaskComarcas(fila, selected = '') {
@@ -2721,9 +2933,17 @@ function openEditTaskDialog(taskId) {
   });
   $('#edit-task-submit').disabled = requireAssunto && !agOk;
   const curFila = taskNucleo(task);
-  $('#edit-task-fila').innerHTML = `<option value="triagem" ${curFila === 'triagem' ? 'selected' : ''}>Sem regional (triagem)</option>`
+  const editFila = $('#edit-task-fila');
+  editFila.required = isAss;
+  $('#edit-task-fila-label').textContent = isAss ? 'Regional *' : 'Regional';
+  editFila.innerHTML = (isAss
+    ? `<option value="" disabled ${curFila === 'triagem' ? 'selected' : ''}>Escolha a regional…</option>`
+    : `<option value="triagem" ${curFila === 'triagem' ? 'selected' : ''}>Sem regional (triagem)</option>`)
     + FILA_IDS.map(id => `<option value="${id}" ${id === curFila ? 'selected' : ''}>${filaNome(id)} · Núcleo ${id.split('.')[0]}</option>`).join('');
   fillEditTaskComarcas(curFila, task.comarca || '');
+  // Assessor não troca regional nem comarca, mesmo em demanda criada por ele.
+  editFila.disabled = isRestrictedAssessor();
+  if (isRestrictedAssessor()) $('#edit-task-comarca').disabled = true;
   $('#edit-task-regime').value = task.regime || '';
   $('#edit-task-dialog').showModal();
 }
@@ -2738,11 +2958,13 @@ async function submitEditTask(form) {
   const nextDesc = (data.descricao || '').trim();
   const nextPrio = data.prioridade === 'urgente' ? 'urgente' : 'normal';
   const nextAg = (data.agrupador || '').trim();
-  const nextFila = FILA_IDS.includes(data.fila) ? data.fila : 'triagem';
-  const nextComarca = nextFila === 'triagem' ? '' : (data.comarca || '').trim();
+  const lockFila = isRestrictedAssessor();
+  const nextFila = lockFila ? taskNucleo(task) : (FILA_IDS.includes(data.fila) ? data.fila : 'triagem');
+  const nextComarca = lockFila ? (task.comarca || '') : (nextFila === 'triagem' ? '' : (data.comarca || '').trim());
   const nextRegime = ['aberto', 'fechado'].includes(data.regime) ? data.regime : null;
   if (!nextProcesso) { toast('Informe o número do processo.'); return false; }
   if ((isAss || !isEmail) && !nextAg) { toast('Selecione um assunto.'); return false; }
+  if (isAss && !lockFila && nextFila === 'triagem') { toast('Escolha a regional.'); return false; }
 
   const changes = [];
   const update = {};
@@ -2756,6 +2978,7 @@ async function submitEditTask(form) {
   if (nextPrio !== (task.prioridade || 'normal')) { update.prioridade = nextPrio; changes.push('prioridade'); }
   if (nextFila !== taskNucleo(task) || nextComarca !== (task.comarca || '')) {
     update.nucleo = nextFila;
+    if (classifica()) update.periodo = filaPeriodo(nextFila) || taskPeriodo(task);
     update.comarca = nextComarca;
     changes.push('regional/comarca');
   }
@@ -2856,6 +3079,31 @@ document.addEventListener('click', async event => {
     renderMain();
   }
   if (action === 'open-detail') openTaskDetail(t.dataset.taskId);
+  if (action === 'open-archive') {
+    const task = state.tasks.get(t.dataset.taskId);
+    if (state.me?.role !== 'gerencia' || !task || task.archivedAt) return;
+    state.dialogTask = task.id;
+    $('#archive-form').reset();
+    $('#archive-sub').textContent = `${taskTitle(task)}${task.processo ? ` · Proc. ${task.processo}` : ''}`;
+    $('#archive-task-dialog').showModal();
+  }
+  if (action === 'import-review-email') {
+    try { await importarEmailPendente(t.dataset.id); }
+    catch (e) { fail(e, 'importar o e-mail'); }
+  }
+  if (action === 'discard-review-email') {
+    const email = state.pendingEmails.get(t.dataset.id);
+    if (!email || state.me?.role !== 'gerencia' || !confirm(`Descartar “${email.assunto || '(sem assunto)'}”?`)) return;
+    updateDoc(doc(db, 'emailsForaPeriodo', email.id), {
+      status: 'descartado', reviewedBy: state.uid, reviewedAt: serverTimestamp()
+    }).then(() => toast('E-mail descartado da fila de revisão'))
+      .catch(e => fail(e, 'descartar o e-mail'));
+  }
+  if (action === 'restore-task') {
+    if (!confirm('Restaurar esta demanda aos painéis?')) return;
+    try { await restaurarDemanda(t.dataset.taskId); }
+    catch (e) { fail(e, 'restaurar a demanda'); }
+  }
   if (action === 'admin-filter') {
     state.adminFilter = t.dataset.filter;
     state.adminRoleFilter = 'todos';
@@ -2991,15 +3239,6 @@ document.addEventListener('click', async event => {
     } else if (act === 'nota' || act === 'concluir') openNoteDialog(taskId, act);
     else if (act !== 'cancelar' || confirm('Cancelar esta solicitação?')) taskAction(taskId, act);
   }
-  if (action === 'seeu-regime') {
-    t.closest('details')?.removeAttribute('open');
-    const task = state.tasks.get(t.dataset.taskId);
-    if (t.dataset.regime && task && !task.regime && canActOnTask(task)) {
-      updateDoc(doc(db, 'tasks', task.id), { regime: t.dataset.regime, updatedAt: serverTimestamp(),
-        history: arrayUnion({ uid: state.uid, name: state.me.name, action: 'regime', at: Timestamp.now(), note: REGIMES[t.dataset.regime] }) })
-        .catch(e => fail(e, 'salvar o regime'));
-    }
-  }
   if (action === 'classificar') openClassifyDialog(t.dataset.taskId);
   if (action === 'designar') openAssignDialog(t.dataset.taskId);
   if (action === 'goto-task' || action === 'focus-task') {
@@ -3101,6 +3340,13 @@ document.addEventListener('submit', async event => {
     $('#note-dialog').close();
     taskAction(state.dialogTask, state.noteMode, note);
   }
+  if (form.id === 'archive-form') {
+    event.preventDefault();
+    const motivo = form.reason.value;
+    $('#archive-task-dialog').close();
+    try { await arquivarDemanda(state.dialogTask, motivo); }
+    catch (e) { fail(e, 'arquivar a demanda'); }
+  }
 });
 
 document.addEventListener('input', event => {
@@ -3148,6 +3394,7 @@ document.addEventListener('change', event => {
   }
   if (el.id === 'task-painel') {
     refreshTaskDialogHeader(el.value);
+    fillTaskFilas(el.value, $('#task-fila').value);
     refreshTaskAssignees();
   }
   if (el.id === 'task-fila') {
@@ -3177,6 +3424,11 @@ document.addEventListener('change', event => {
   if (el.id === 'overview-fila') { state.overviewFila = el.value; renderMain(); }
   if (el.id === 'overview-assignee') { state.overviewAssignee = el.value; renderMain(); }
   if (el.id === 'admin-role-filter') { state.adminRoleFilter = el.value; renderMain(); }
+  if (el.dataset.change === 'review-period') {
+    state.reviewPeriods.set(el.dataset.id, Number(el.value));
+    const importButton = el.closest('.review-email-actions')?.querySelector('[data-action="import-review-email"]');
+    if (importButton) importButton.disabled = false;
+  }
   if (el.closest('#auto-assign-users')) updateAutoAssignPreview();
   if (el.dataset.change === 'auto-recebe') {
     updateDoc(doc(db, 'users', el.dataset.uid), { autoRecebe: el.checked })

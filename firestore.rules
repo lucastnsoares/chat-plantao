@@ -114,6 +114,22 @@ service cloud.firestore {
       }
     }
 
+    match /emailsForaPeriodo/{emailId} {
+      allow read: if isGerencia();
+      allow create, delete: if false;
+      allow update: if isGerencia()
+        && resource.data.status == 'pendente'
+        && request.resource.data.status in ['importado', 'descartado']
+        && request.resource.data.reviewedAt == request.time
+        && request.resource.data.reviewedBy == request.auth.uid
+        && changed().hasOnly(['status', 'reviewedAt', 'reviewedBy', 'periodo', 'taskId'])
+        && (request.resource.data.status == 'importado'
+            ? (request.resource.data.periodo in [1, 2]
+                && request.resource.data.taskId is string
+                && request.resource.data.taskId.size() <= 120)
+            : !changed().hasAny(['periodo', 'taskId']));
+    }
+
     // Solicitações do chat, demandas de painel (servidores/assessores) e pedidos vindos do e-mail (origem 'email', criados só pela Cloud Function).
     match /tasks/{taskId} {
       function canSee(data) {
@@ -127,6 +143,7 @@ service cloud.firestore {
           && (!diff.hasAny(['prioridade']) || req.prioridade in ['normal', 'urgente'])
           && (!diff.hasAny(['agrupador']) || req.agrupador == null || (req.agrupador is string && req.agrupador.size() <= 80))
           && (!diff.hasAny(['nucleo', 'comarca']) || (validFila(req.nucleo) && req.comarca is string && req.comarca.size() <= 100))
+          && (!diff.hasAny(['periodo']) || req.get('periodo', null) == null || req.periodo in [1, 2])
           && (!diff.hasAny(['regime']) || req.regime in ['aberto', 'fechado', null]);
       }
 
@@ -143,6 +160,7 @@ service cloud.firestore {
           && req.status == 'pendente'
           && req.get('assigneeId', null) == null
           && req.get('assigneeName', null) == null
+          && req.get('nucleo', 'triagem') != 'triagem'
           && (boss || res.get('assigneeId', null) in [null, request.auth.uid]);
         let toSrv = curP == 'assessores' && req.get('painel', curP) == 'servidores'
           && res.status in ['pendente', 'andamento']
@@ -159,7 +177,21 @@ service cloud.firestore {
             || (me.role == 'assessor' && res.get('nucleo', 'triagem') in assRegs)
             || (canEdit && !diff.hasAny(['status', 'assigneeId', 'assigneeName', 'painel', 'notes'])))
           && (boss || res.get('assigneeId', null) in [null, request.auth.uid])
-          && diff.hasOnly(['status', 'assigneeId', 'assigneeName', 'notes', 'history', 'updatedAt', 'nucleo', 'comarca', 'regime', 'painel', 'tipo', 'agrupador', 'processo', 'descricao', 'prioridade'])
+          && diff.hasOnly(['status', 'assigneeId', 'assigneeName', 'notes', 'history', 'updatedAt', 'nucleo', 'comarca', 'regime', 'painel', 'tipo', 'agrupador', 'processo', 'descricao', 'prioridade', 'periodo', 'archivedAt', 'archiveReason', 'archivedBy'])
+          && (!diff.hasAny(['archivedAt', 'archiveReason', 'archivedBy'])
+              || (boss
+                  && diff.hasOnly(['archivedAt', 'archiveReason', 'archivedBy', 'history', 'updatedAt'])
+                  && (res.get('archivedAt', null) == null
+                      ? (req.archivedAt == request.time
+                          && req.archiveReason in ['demandas_de_teste', 'demandas_finalizadas']
+                          && req.archivedBy == request.auth.uid)
+                      : (req.get('archivedAt', null) == null
+                          && req.get('archiveReason', null) == null
+                          && req.get('archivedBy', null) == null))))
+          && (res.get('archivedAt', null) == null
+              || (boss
+                  && diff.hasOnly(['archivedAt', 'archiveReason', 'archivedBy', 'history', 'updatedAt'])
+                  && req.get('archivedAt', null) == null))
           && validTaskFields(req, diff)
           && (!diff.hasAny(['painel']) || toAss || toSrv)
           && (!diff.hasAny(['processo', 'descricao']) || canEdit)
@@ -168,7 +200,12 @@ service cloud.firestore {
           && (!diff.hasAny(['agrupador']) || canEdit || toAss || toSrv
               || (res.status in ['pendente', 'andamento'] && res.get('agrupador', null) in [null, '']
                   && req.agrupador is string && req.agrupador.size() > 0))
-          && (!diff.hasAny(['nucleo', 'comarca']) || boss || canEdit)
+          // Assessor nunca troca regional/comarca; no painel da Assessoria a regional não pode voltar para triagem.
+          && (!diff.hasAny(['nucleo', 'comarca'])
+              || ((boss || (me.role != 'assessor' && (canEdit || toAss)))
+                  && (req.get('painel', 'servidores') != 'assessores' || req.nucleo != 'triagem')))
+          && (!diff.hasAny(['periodo']) || boss
+              || (toAss && me.role != 'assessor' && req.periodo == (req.nucleo.matches('.*[.]1') ? 1 : 2)))
           && (!diff.hasAny(['assigneeId', 'assigneeName'])
               || toAss || toSrv
               || (res.get('assigneeId', null) in [null, request.auth.uid]
@@ -209,25 +246,46 @@ service cloud.firestore {
             && request.resource.data.get('origem', '') == 'painel'
             && request.resource.data.chatId == null
             && request.resource.data.members == [])
+          || (isGerencia()
+            && request.resource.data.get('origem', '') == 'email'
+            && request.resource.data.chatId == null
+            && request.resource.data.members == []
+            && request.resource.data.requesterId == null
+            && request.resource.data.get('periodo', 0) in [1, 2]
+            && request.resource.data.email is map
+            && request.resource.data.email.get('gmailId', '') is string
+            && request.resource.data.email.get('gmailId', '').size() <= 100
+            && getAfter(/databases/$(database)/documents/emailsForaPeriodo/$(request.resource.data.email.gmailId)).data.status == 'importado'
+            && getAfter(/databases/$(database)/documents/emailsForaPeriodo/$(request.resource.data.email.gmailId)).data.taskId == taskId
+            && getAfter(/databases/$(database)/documents/emailsForaPeriodo/$(request.resource.data.email.gmailId)).data.periodo == request.resource.data.periodo)
         )
         && (!('painel' in request.resource.data) || request.resource.data.painel in ['servidores', 'assessores'])
         && (!('nucleo' in request.resource.data) || validFila(request.resource.data.nucleo))
+        && (request.resource.data.get('painel', 'servidores') != 'assessores'
+            || request.resource.data.get('nucleo', 'triagem') != 'triagem')
+        && (!('periodo' in request.resource.data) || request.resource.data.periodo == null || request.resource.data.periodo in [1, 2])
         && (!('comarca' in request.resource.data)
             || (request.resource.data.comarca is string && request.resource.data.comarca.size() <= 100))
         && (!('agrupador' in request.resource.data)
             || request.resource.data.agrupador == null
             || (request.resource.data.agrupador is string && request.resource.data.agrupador.size() <= 80))
-        && request.resource.data.requesterId == request.auth.uid
+        && (request.resource.data.get('origem', '') == 'email'
+            ? (isGerencia() && request.resource.data.requesterId == null)
+            : request.resource.data.requesterId == request.auth.uid)
         && request.resource.data.status == 'pendente'
         && request.resource.data.createdAt == request.time
-        && request.resource.data.processo is string && request.resource.data.processo.size() > 0
+        && request.resource.data.processo is string
+        && (request.resource.data.get('origem', '') == 'email'
+            ? request.resource.data.processo.size() <= 40
+            : request.resource.data.processo.size() > 0 && request.resource.data.processo.size() <= 40)
         && request.resource.data.processo.size() <= 40
         && request.resource.data.descricao is string && request.resource.data.descricao.size() <= 2000;
 
       // Pedido original (processo, descrição, solicitante, conversa) é imutável; o tipo de ação só pode ser atualizado ao encaminhar/despachar entre painéis.
-      // Só gerência/subgerência classifica (regional + comarca) e designa/reatribui tarefas para outros usuários.
+      // Ao enviar para a Assessoria a regional é obrigatória e quem envia pode escolhê-la ou trocá-la; assessor nunca troca.
+      // Fora do envio (e da edição pelo criador), só gerência/subgerência classifica (regional + comarca) e designa/reatribui tarefas para outros usuários.
       // Servidores podem encaminhar tarefas abertas para Assessores; Assessores (e gerência/subgerência) despacham e devolvem para a regional em Servidores.
-      // O regime qualquer um informa ao abrir no SEEU.
+      // Qualquer usuário pode informar o regime do processo.
       // Só assume quem recebeu a tarefa (ou qualquer aprovado se sem responsável); só conclui quem assumiu.
       allow update: if canSee(resource.data) && canUpdateTask();
 

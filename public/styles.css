@@ -1484,23 +1484,6 @@ button.page-stat { color: inherit; font: inherit; text-align: left; cursor: poin
 @media (max-width: 1180px) { .topbar { gap: 14px; } .brand span:last-child, .session-pill { display: none; } }
 @media (max-width: 760px) { .nav-label { display: none; } .topnav button { padding: 0 9px; } }
 
-/* Abrir no SEEU e regime */
-.proc-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.btn-seeu {
-  display: inline-flex; align-items: center; gap: 5px; min-height: 32px; padding: 5px 10px; border-radius: 9px;
-  background: var(--info-soft); color: var(--info); font-size: 11px; font-weight: 700; text-decoration: none; cursor: pointer; list-style: none;
-}
-.btn-seeu::-webkit-details-marker { display: none; }
-.btn-seeu .material-icons-outlined { font-size: 15px; }
-.btn-seeu:hover { filter: brightness(.95); }
-.seeu-menu { position: relative; }
-.seeu-pop {
-  position: absolute; z-index: 5; top: calc(100% + 4px); left: 0; display: flex; flex-direction: column; min-width: 220px; padding: 6px;
-  background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow);
-}
-.seeu-pop span { padding: 4px 8px 6px; color: var(--muted); font-size: 10.5px; font-weight: 700; }
-.seeu-pop a { padding: 8px; border-radius: 8px; color: var(--text); font-size: 12px; font-weight: 600; text-decoration: none; }
-.seeu-pop a:hover { background: var(--surface-raised); color: var(--primary); }
 .regime-tag { padding: 1px 6px; border-radius: 5px; background: var(--success-soft, var(--info-soft)); color: var(--success, var(--info)); text-transform: none; letter-spacing: .04em; }
 .assigned-tag { padding: 1px 6px; border-radius: 5px; background: var(--warning-soft); color: var(--warning); text-transform: none; letter-spacing: .04em; }
 .assigned-hint { background: var(--info-soft); color: var(--info); }
@@ -2064,4 +2047,27 @@ button.page-stat { color: inherit; font: inherit; text-align: left; cursor: poin
   margin-top: 0; padding: 10px 12px; border: 1px dashed color-mix(in srgb, var(--purple) 35%, var(--border));
   border-radius: 10px; background: color-mix(in srgb, var(--purple-soft) 35%, var(--surface));
 }
+.review-email-list { display: flex; flex-direction: column; gap: 12px; }
+.review-email-card, .archived-task-card {
+  display: flex; flex-direction: column; gap: 12px; padding: 15px 16px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+  box-shadow: var(--shadow-sm);
+}
+.review-email-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.review-email-head > div { display: flex; flex: 1; min-width: 220px; flex-direction: column; gap: 4px; }
+.review-email-head strong { color: var(--text); font-size: 14px; }
+.review-email-head > div > span { color: var(--muted); font-size: 12px; }
+.review-email-suggestion { margin: 0; color: var(--info); font-size: 12px; font-weight: 700; }
+.review-email-body { padding: 10px 12px; background: var(--surface-raised); border-radius: 10px; }
+.review-email-body summary { color: var(--primary); font-size: 12px; font-weight: 700; cursor: pointer; }
+.review-email-body pre { max-height: 360px; overflow: auto; margin: 10px 0 0; color: var(--text-soft); font: inherit; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.review-email-actions { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; padding-top: 10px; border-top: 1px solid var(--border); }
+.review-email-actions .form-field { flex: 1 1 220px; margin: 0; }
+.report-table-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; }
+.report-table { width: 100%; border-collapse: collapse; text-align: left; }
+.report-table th, .report-table td { padding: 13px 15px; border-bottom: 1px solid var(--border); font-size: 13px; }
+.report-table thead th { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+.report-table td { color: var(--text); font-variant-numeric: tabular-nums; }
+.report-table .report-total th, .report-table .report-total td { border-bottom: 0; font-weight: 800; }
+.archive-reason { margin: 0; color: var(--muted); font-size: 12px; }
 .ov-panel-tab.has-alert b { background: var(--warning); color: #fff; }

@@ -22,6 +22,17 @@ test('"comarca de X" classifica, com ou sem acento', () => {
   assert.equal(c('Urgente', 'COMARCA DE SÃO JOÃO DEL-REI').comarca, 'São João del-Rei');
 });
 
+test('a comarca é encaminhada à fila do período em que o e-mail foi recebido', () => {
+  assert.equal(classificar({
+    assunto: 'Pedido - Comarca de Uberlândia',
+    data: Date.parse('2026-12-28T17:59:59-03:00')
+  }).nucleo, 'V.1');
+  assert.equal(classificar({
+    assunto: 'Pedido - Comarca de Uberlândia',
+    data: Date.parse('2026-12-28T18:00:00-03:00')
+  }).nucleo, 'V.2');
+});
+
 test('nome mais longo ganha do contido nele', () => {
   assert.equal(c('Execução - Poços de Caldas').comarca, 'Poços de Caldas');
   assert.equal(c('VEC São João Nepomuceno').comarca, 'São João Nepomuceno');

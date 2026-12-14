@@ -113,7 +113,7 @@
       <label class="form-field"><span>Detalhes</span>
         <textarea name="descricao" rows="3" maxlength="2000" placeholder="Informações para quem for executar"></textarea></label>
       <div class="form-row">
-        <label class="form-field"><span>Regional</span><select name="fila" id="task-fila"></select></label>
+        <label class="form-field"><span id="task-fila-label">Regional</span><select name="fila" id="task-fila"></select></label>
         <label class="form-field"><span>Comarca</span><select name="comarca" id="task-comarca" disabled></select></label>
       </div>
       <div class="form-row">
@@ -142,7 +142,7 @@
           <option value="" disabled selected>Escolha o regime…</option>
           <option value="aberto">Aberto</option>
           <option value="fechado">Fechado / semiaberto</option>
-          <option value="nao-sei">Não sei (o SEEU abre no fechado)</option>
+          <option value="nao-sei">Não sei (considerar fechado/semiaberto)</option>
         </select></label>
       <label class="form-field" id="classify-assignee-field"><span>Designar para (opcional)</span>
         <select name="assignee" id="classify-assignee"></select></label>
@@ -206,6 +206,25 @@
     <div id="task-detail-body"></div>
   </dialog>
 
+  <dialog id="archive-task-dialog" class="dialog">
+    <form id="archive-form" method="dialog">
+      <header class="view-heading">
+        <span class="brand-mark"><span class="material-icons-outlined">archive</span></span>
+        <div><span class="section-label">Gerência · Arquivamento</span><h2>Arquivar demanda</h2><p id="archive-sub"></p></div>
+      </header>
+      <label class="form-field"><span>Motivo *</span>
+        <select name="reason" required>
+          <option value="" disabled selected>Selecione o motivo…</option>
+          <option value="demandas_de_teste">Demandas de teste (excluir dos relatórios)</option>
+          <option value="demandas_finalizadas">Demandas finalizadas (manter nos relatórios)</option>
+        </select></label>
+      <footer class="dialog-actions">
+        <button type="button" class="btn-secondary" data-action="close-dialog">Cancelar</button>
+        <button type="submit" class="btn-primary"><span class="material-icons-outlined">archive</span>Arquivar</button>
+      </footer>
+    </form>
+  </dialog>
+
   <!-- Encaminhar para Assessoria / Despachar para Secretaria -->
   <dialog id="transfer-dialog" class="dialog">
     <form id="transfer-form" method="dialog">
@@ -224,7 +243,7 @@
           </select></label>
       </div>
       <div class="form-row" id="transfer-fila-row" hidden>
-        <label class="form-field"><span>Regional de destino *</span><select name="fila" id="transfer-fila"></select></label>
+        <label class="form-field"><span id="transfer-fila-label">Regional *</span><select name="fila" id="transfer-fila"></select></label>
         <label class="form-field"><span>Comarca</span><select name="comarca" id="transfer-comarca"></select></label>
       </div>
       <label class="form-field"><span id="transfer-note-label">Observação / orientação (opcional)</span>
@@ -258,7 +277,7 @@
       <label class="form-field"><span>Detalhes</span>
         <textarea name="descricao" id="edit-task-descricao" rows="3" maxlength="2000"></textarea></label>
       <div class="form-row">
-        <label class="form-field"><span>Regional</span><select name="fila" id="edit-task-fila"></select></label>
+        <label class="form-field"><span id="edit-task-fila-label">Regional</span><select name="fila" id="edit-task-fila"></select></label>
         <label class="form-field"><span>Comarca</span><select name="comarca" id="edit-task-comarca"></select></label>
       </div>
       <label class="form-field"><span>Regime</span>
