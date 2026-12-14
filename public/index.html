@@ -142,7 +142,7 @@
           <option value="" disabled selected>Escolha o regime…</option>
           <option value="aberto">Aberto</option>
           <option value="fechado">Fechado / semiaberto</option>
-          <option value="nao-sei">Não sei (considerar fechado/semiaberto)</option>
+          <option value="nao-sei">Não informado</option>
         </select></label>
       <label class="form-field" id="classify-assignee-field"><span>Designar para (opcional)</span>
         <select name="assignee" id="classify-assignee"></select></label>
@@ -178,6 +178,13 @@
         <span class="brand-mark"><span class="material-icons-outlined">balance</span></span>
         <div><span class="section-label">Distribuição equitativa</span><h2>Designação automática</h2><p id="auto-assign-sub"></p></div>
       </header>
+      <label class="form-field auto-assign-criterion"><span>Critério de distribuição</span>
+        <select id="auto-assign-strategy">
+          <option value="received">Menor total histórico de demandas recebidas (padrão)</option>
+          <option value="current">Menor número de demandas atualmente em aberto (regra atual)</option>
+        </select>
+        <small class="field-hint">O limite de tarefas em aberto e as regras de elegibilidade continuam valendo nos dois critérios.</small>
+      </label>
       <div class="auto-assign-toolbar">
         <span id="auto-assign-count"></span>
         <span class="auto-assign-quick">
@@ -251,6 +258,22 @@
       <footer class="dialog-actions">
         <button type="button" class="btn-secondary" data-action="close-dialog">Cancelar</button>
         <button type="submit" class="btn-primary" id="transfer-submit"><span class="material-icons-outlined">send</span> Confirmar</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Alterar regional da demanda (servidores) -->
+  <dialog id="region-dialog" class="dialog">
+    <form id="region-form" method="dialog">
+      <header class="view-heading">
+        <span class="brand-mark"><span class="material-icons-outlined">place</span></span>
+        <div><span class="section-label">Regional da demanda</span><h2>Alterar regional</h2><p id="region-sub"></p></div>
+      </header>
+      <label class="form-field"><span>Regional *</span><select name="fila" id="region-fila" required></select></label>
+      <label class="form-field"><span>Comarca</span><select name="comarca" id="region-comarca"></select></label>
+      <footer class="dialog-actions">
+        <button type="button" class="btn-secondary" data-action="close-dialog">Cancelar</button>
+        <button type="submit" class="btn-primary"><span class="material-icons-outlined">save</span> Salvar regional</button>
       </footer>
     </form>
   </dialog>

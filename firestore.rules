@@ -147,6 +147,14 @@ service cloud.firestore {
           && (!diff.hasAny(['regime']) || req.regime in ['aberto', 'fechado', null]);
       }
 
+      // Função à parte: canUpdateTask já usa o máximo de 10 variáveis `let` permitido nas regras.
+      function serverCanChangeRegion(res, me) {
+        return me.role == 'servidor' && res.get('painel', 'servidores') == 'servidores'
+          && res.status in ['pendente', 'andamento']
+          && res.get('assigneeId', null) in [null, request.auth.uid]
+          && (res.get('chatId', null) in [null, 'geral'] || request.auth.uid in res.members);
+      }
+
       function canUpdateTask() {
         let req = request.resource.data;
         let res = resource.data;
@@ -202,10 +210,12 @@ service cloud.firestore {
                   && req.agrupador is string && req.agrupador.size() > 0))
           // Assessor nunca troca regional/comarca; no painel da Assessoria a regional não pode voltar para triagem.
           && (!diff.hasAny(['nucleo', 'comarca'])
-              || ((boss || (me.role != 'assessor' && (canEdit || toAss)))
+              || ((boss || (me.role != 'assessor' && (canEdit || toAss || serverCanChangeRegion(res, me))))
                   && (req.get('painel', 'servidores') != 'assessores' || req.nucleo != 'triagem')))
           && (!diff.hasAny(['periodo']) || boss
-              || (toAss && me.role != 'assessor' && req.periodo == (req.nucleo.matches('.*[.]1') ? 1 : 2)))
+              || (me.role != 'assessor' && (toAss || serverCanChangeRegion(res, me))
+                  && req.get('nucleo', 'triagem') != 'triagem'
+                  && req.periodo == (req.nucleo.matches('.*[.]1') ? 1 : 2)))
           && (!diff.hasAny(['assigneeId', 'assigneeName'])
               || toAss || toSrv
               || (res.get('assigneeId', null) in [null, request.auth.uid]
@@ -282,8 +292,8 @@ service cloud.firestore {
         && request.resource.data.descricao is string && request.resource.data.descricao.size() <= 2000;
 
       // Pedido original (processo, descrição, solicitante, conversa) é imutável; o tipo de ação só pode ser atualizado ao encaminhar/despachar entre painéis.
+      // Gerência/subgerência classifica e designa; servidores podem mudar regional/comarca de demandas abertas da Secretaria que não estejam atribuídas a outra pessoa.
       // Ao enviar para a Assessoria a regional é obrigatória e quem envia pode escolhê-la ou trocá-la; assessor nunca troca.
-      // Fora do envio (e da edição pelo criador), só gerência/subgerência classifica (regional + comarca) e designa/reatribui tarefas para outros usuários.
       // Servidores podem encaminhar tarefas abertas para Assessores; Assessores (e gerência/subgerência) despacham e devolvem para a regional em Servidores.
       // Qualquer usuário pode informar o regime do processo.
       // Só assume quem recebeu a tarefa (ou qualquer aprovado se sem responsável); só conclui quem assumiu.

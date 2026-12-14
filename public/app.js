@@ -9,6 +9,7 @@ import {
 import {
   getStorage, connectStorageEmulator, ref as storageRef, uploadBytesResumable, getBlob
 } from 'https://www.gstatic.com/firebasejs/12.6.0/firebase-storage.js';
+import { compareDistributionCandidates, hasReceivedDemand } from './distribution.js';
 
 const firebaseConfig = {
   apiKey: 'AIzaSyDji_q6DKGowr9lxfj1_OsSOES3vP2Pclk',
@@ -266,7 +267,7 @@ function taskDisplayStatus(task) {
 }
 const ACTION_VERB = {
   criou: 'abriu', assumir: 'assumiu', concluir: 'concluiu', reabrir: 'reabriu', cancelar: 'cancelou', nota: 'comentou',
-  editar: 'editou a demanda', prioridade: 'alterou a prioridade para', assunto: 'definiu o assunto',
+  editar: 'editou a demanda', prioridade: 'alterou a prioridade para', assunto: 'definiu o assunto', regional: 'alterou a regional',
   recebido: 'recebido', mover: 'atribuiu a', regime: 'informou o regime:',
   designar: 'designou para', desatribuir: 'devolveu para a fila',
   encaminhar: 'encaminhou para Assessoria', despachar: 'despachou e devolveu para Secretaria'
@@ -414,14 +415,18 @@ function userWorkload(uid) {
   let open = 0;
   let total = 0;
   let lastAt = 0;
-  for (const t of allTasks()) {
+  let received = 0;
+  for (const t of allStoredTasks()) {
+    // O histórico inclui as arquivadas, menos as de teste; a carga atual só conta as ativas.
+    if (t.archiveReason !== 'demandas_de_teste' && hasReceivedDemand(t, uid)) received++;
+    if (t.archivedAt) continue;
     if (t.assigneeId !== uid || t.status === 'cancelada') continue;
     total++;
     if (isOpen(t)) open++;
     const ts = toDate(t.updatedAt || t.createdAt)?.getTime() || 0;
     if (ts > lastAt) lastAt = ts;
   }
-  return { open, total, lastAt };
+  return { open, total, lastAt, received };
 }
 
 function userAssessorRegionais(u) {
@@ -446,6 +451,11 @@ function canEditTask(task) {
   if (taskOrigem(task) === 'painel' && task.requesterId === state.uid && (!task.assigneeId || task.assigneeId === state.uid)) return true;
   if (taskOrigem(task) === 'chat' && task.assigneeId === state.uid) return true;
   return false;
+}
+function canChangeTaskRegion(task) {
+  return Boolean(task && !task.archivedAt && isOpen(task) && taskPainel(task) === 'servidores'
+    && state.me?.role === 'servidor' && (!task.assigneeId || task.assigneeId === state.uid)
+    && (!task.chatId || task.chatId === 'geral' || (task.members || []).includes(state.uid)));
 }
 const canPostToTaskChat = task => Boolean(task?.chatId) && (task.chatId === 'geral' || (task.members || []).includes(state.uid));
 function ensureValidAssessorFila() {
@@ -509,7 +519,7 @@ function eligibleUsersForTask(task) {
     .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
 }
 
-function planEquitableDistribution(tasks, selectedIds) {
+function planEquitableDistribution(tasks, selectedIds, strategy = 'received') {
   const allowed = new Set(selectedIds);
   const sim = new Map();
   for (const uid of allowed) {
@@ -524,10 +534,11 @@ function planEquitableDistribution(tasks, selectedIds) {
   ordered.forEach((task, i) => {
     const candidates = [...sim.values()].filter(s => userMatchesTaskRules(s.user, task, s.open));
     if (!candidates.length) { skipped++; return; }
-    candidates.sort((a, b) => a.open - b.open || a.total - b.total || a.lastAt - b.lastAt || a.user.name.localeCompare(b.user.name, 'pt-BR'));
+    candidates.sort((a, b) => compareDistributionCandidates(a, b, strategy));
     const chosen = candidates[0];
     chosen.open++;
     chosen.total++;
+    if (!hasReceivedDemand(task, chosen.user.id)) chosen.received++;
     chosen.added++;
     chosen.lastAt = Date.now() + i;
     assignments.push({ task, user: chosen.user });
@@ -535,10 +546,13 @@ function planEquitableDistribution(tasks, selectedIds) {
   return { assignments, sim, skipped };
 }
 
-function pickEquitableUser(task) {
+const isAutoAssignee = value => value === '__auto__' || value === '__auto_current__';
+const autoAssigneeStrategy = value => value === '__auto_current__' ? 'current' : 'received';
+
+function pickEquitableUser(task, strategy = 'received') {
   const eligible = eligibleUsersForTask(task).filter(u => userAutoConfig(u).recebe);
   if (!eligible.length) return null;
-  const { assignments } = planEquitableDistribution([task], eligible.map(u => u.id));
+  const { assignments } = planEquitableDistribution([task], eligible.map(u => u.id), strategy);
   return assignments[0]?.user || null;
 }
 
@@ -580,8 +594,9 @@ async function createTask(form) {
   const isChat = Boolean(chatId);
   const origem = isChat ? 'chat' : 'painel';
   const members = isChat ? chatMembers(chatId) : [];
-  const assignee = data.assignee === '__auto__'
-    ? pickEquitableUser({ origem, painel, chatId: chatId || null, members, nucleo })
+  const isAuto = isAutoAssignee(data.assignee);
+  const assignee = isAuto
+    ? pickEquitableUser({ origem, painel, chatId: chatId || null, members, nucleo }, autoAssigneeStrategy(data.assignee))
     : (data.assignee ? state.users.get(data.assignee) : null);
   const tipo = agrupador;
   const processo = data.processo.trim();
@@ -591,7 +606,14 @@ async function createTask(form) {
     requesterId: state.uid, requesterName: state.me.name,
     assigneeId: assignee ? assignee.id : null, assigneeName: assignee?.name || null,
     status: 'pendente', notes: [],
-    history: [{ uid: state.uid, name: state.me.name, action: 'criou', at: Timestamp.now() }],
+    history: [
+      { uid: state.uid, name: state.me.name, action: 'criou', at: Timestamp.now() },
+      ...(assignee ? [{
+        uid: state.uid, name: state.me.name, action: 'designar', at: Timestamp.now(),
+        destinatario: assignee.name, destinatarioId: assignee.id,
+        ...(isAuto ? { auto: true } : {})
+      }] : [])
+    ],
     createdAt: serverTimestamp(), updatedAt: serverTimestamp()
   };
   const taskRef = doc(collection(db, 'tasks'));
@@ -730,6 +752,8 @@ function taskCard(task, { showChat = false, inModal = false, contextPainel = nul
   }
   if (classifica() && !task.archivedAt) {
     primaryBtns.push(`<button type="button" class="btn-secondary" data-action="classificar" data-task-id="${esc(task.id)}"><span class="material-icons-outlined">place</span>${nucleo === 'triagem' ? 'Atribuir regional' : 'Alterar regional'}</button>`);
+  } else if (canChangeTaskRegion(task)) {
+    primaryBtns.push(`<button type="button" class="btn-secondary" data-action="change-region" data-task-id="${esc(task.id)}"><span class="material-icons-outlined">place</span>${nucleo === 'triagem' ? 'Atribuir regional' : 'Alterar regional'}</button>`);
   }
   if (state.me?.role === 'gerencia' && !task.archivedAt) {
     menuItems.push(`<button type="button" data-action="open-archive" data-task-id="${esc(task.id)}"><span class="material-icons-outlined">archive</span>Arquivar demanda</button>`);
@@ -2391,9 +2415,13 @@ function fillClassifyAssignees(task, fila) {
   const autoUser = pickEquitableUser(simulated);
   const keepLabel = task.assigneeName ? `Manter responsável atual (${task.assigneeName})` : 'Não designar agora';
   const autoOpt = autoUser
-    ? `<option value="__auto__">⚡ Automático — menor carga (${esc(autoUser.name)} · ${userWorkload(autoUser.id).open} em aberto)</option>`
+    ? `<option value="__auto__">⚡ Automático — menos demandas recebidas (${esc(autoUser.name)} · ${userWorkload(autoUser.id).received} no histórico)</option>`
     : '';
-  assignSel.innerHTML = `<option value="">${esc(keepLabel)}</option>${autoOpt}`
+  const currentAutoUser = pickEquitableUser(simulated, 'current');
+  const currentAutoOpt = currentAutoUser
+    ? `<option value="__auto_current__">⚖ Automático — menor carga atual (${esc(currentAutoUser.name)} · ${userWorkload(currentAutoUser.id).open} em aberto)</option>`
+    : '';
+  assignSel.innerHTML = `<option value="">${esc(keepLabel)}</option>${autoOpt}${currentAutoOpt}`
     + people.map(u => `<option value="${esc(u.id)}">${esc(userOptionLabel(u))}</option>`).join('');
   if (prev && [...assignSel.options].some(o => o.value === prev)) assignSel.value = prev;
 }
@@ -2420,7 +2448,9 @@ async function classificarTask(form) {
   const { fila, comarca, regime, assignee: pick } = Object.fromEntries(new FormData(form));
   const at = Timestamp.now();
   const chosen = !pick || !isOpen(task) ? null
-    : (pick === '__auto__' ? pickEquitableUser({ ...task, nucleo: fila }) : state.users.get(pick));
+    : (isAutoAssignee(pick)
+      ? pickEquitableUser({ ...task, nucleo: fila }, autoAssigneeStrategy(pick))
+      : state.users.get(pick));
   const willAssign = Boolean(chosen && chosen.id !== (task.assigneeId || null));
   const histEntries = [{ uid: state.uid, name: state.me.name, action: 'mover', at, para: fila, comarca }];
   const update = {
@@ -2433,7 +2463,7 @@ async function classificarTask(form) {
     update.status = 'pendente';
     histEntries.push({
       uid: state.uid, name: state.me.name, action: 'designar', at,
-      destinatario: chosen.name, destinatarioId: chosen.id, ...(pick === '__auto__' ? { auto: true } : {})
+      destinatario: chosen.name, destinatarioId: chosen.id, ...(isAutoAssignee(pick) ? { auto: true } : {})
     });
   }
   update.history = arrayUnion(...histEntries);
@@ -2464,9 +2494,13 @@ function openAssignDialog(taskId) {
     ? '<option value="">Ninguém (devolver para a fila)</option>'
     : `<option value="" disabled selected>${people.length ? 'Escolha o responsável…' : (taskPainel(task) === 'assessores' ? 'Nenhum assessor vinculado a esta regional' : 'Nenhum responsável disponível')}</option>`;
   const autoOpt = autoUser
-    ? `<option value="__auto__">⚡ Automático — menor carga (${esc(autoUser.name)} · ${userWorkload(autoUser.id).open} em aberto)</option>`
+    ? `<option value="__auto__">⚡ Automático — menos demandas recebidas (${esc(autoUser.name)} · ${userWorkload(autoUser.id).received} no histórico)</option>`
     : '';
-  $('#assign-user').innerHTML = firstOpt + autoOpt + people.map(u => {
+  const currentAutoUser = pickEquitableUser(task, 'current');
+  const currentAutoOpt = currentAutoUser
+    ? `<option value="__auto_current__">⚖ Automático — menor carga atual (${esc(currentAutoUser.name)} · ${userWorkload(currentAutoUser.id).open} em aberto)</option>`
+    : '';
+  $('#assign-user').innerHTML = firstOpt + autoOpt + currentAutoOpt + people.map(u => {
     const selected = u.id === task.assigneeId ? 'selected' : '';
     return `<option value="${esc(u.id)}" ${selected}>${esc(userOptionLabel(u))}</option>`;
   }).join('');
@@ -2477,8 +2511,8 @@ async function designarTask(form) {
   const task = state.tasks.get(state.dialogTask);
   if (!task || !isOpen(task)) return false;
   const data = Object.fromEntries(new FormData(form));
-  const isAuto = data.assignee === '__auto__';
-  const autoUser = isAuto ? pickEquitableUser(task) : null;
+  const isAuto = isAutoAssignee(data.assignee);
+  const autoUser = isAuto ? pickEquitableUser(task, autoAssigneeStrategy(data.assignee)) : null;
   if (isAuto && !autoUser) {
     toast('Nenhum usuário disponível para designação automática.');
     return false;
@@ -2559,17 +2593,22 @@ function updateAutoAssignPreview() {
   if (!state.autoAssignScope) return;
   const tasks = state.autoAssignScope.taskIds.map(id => state.tasks.get(id)).filter(t => t && t.status === 'pendente' && !t.assigneeId);
   const selectedIds = [...document.querySelectorAll('#auto-assign-users input[type="checkbox"]:checked')].map(el => el.value);
-  const { assignments, sim, skipped } = planEquitableDistribution(tasks, selectedIds);
+  const strategy = $('#auto-assign-strategy').value;
+  const { assignments, sim, skipped } = planEquitableDistribution(tasks, selectedIds, strategy);
   document.querySelectorAll('#auto-assign-users .auto-assign-row').forEach(row => {
     const uid = row.dataset.uid;
-    const baseOpen = userWorkload(uid).open;
+    const workload = userWorkload(uid);
     const info = sim.get(uid);
     const badge = $('.auto-assign-load', row);
     if (info && info.added > 0) {
-      badge.textContent = `${baseOpen} → ${info.open} em aberto (+${info.added})`;
+      badge.textContent = strategy === 'received'
+        ? `${workload.received} → ${info.received} recebidas (+${info.added})`
+        : `${workload.open} → ${info.open} em aberto (+${info.added})`;
       badge.classList.add('will-add');
     } else {
-      badge.textContent = `${baseOpen} em aberto`;
+      badge.textContent = strategy === 'received'
+        ? `${workload.received} recebidas`
+        : `${workload.open} em aberto`;
       badge.classList.remove('will-add');
     }
   });
@@ -2582,7 +2621,8 @@ function updateAutoAssignPreview() {
   } else if (!assignments.length) {
     preview.textContent = 'Nenhuma tarefa elegível para os participantes selecionados (verifique regras de regional, origem ou limite em aberto).';
   } else {
-    preview.textContent = `${assignments.length} tarefa(s) serão distribuídas de forma equilibrada (mantendo status Pendente até cada servidor assumir).${skipped ? ` ${skipped} tarefa(s) ficaram de fora por regra de regional, origem, limite ou conversa privada.` : ''}`;
+    const criterion = strategy === 'received' ? 'pelo total histórico de demandas recebidas' : 'pela carga atualmente em aberto';
+    preview.textContent = `${assignments.length} tarefa(s) serão distribuídas ${criterion} (mantendo status Pendente até cada servidor assumir).${skipped ? ` ${skipped} tarefa(s) ficaram de fora por regra de regional, origem, limite ou conversa privada.` : ''}`;
   }
 }
 
@@ -2595,18 +2635,19 @@ function openAutoAssignDialog(scope) {
     : parsed.fila === 'triagem' ? 'Sem regional' : filaNome(parsed.fila);
   const label = parsed.kind === 'geral' ? filaLabel : `Painel Secretaria · ${filaLabel}`;
   state.autoAssignScope = { scope, painel: 'servidores', label, taskIds: tasks.map(t => t.id) };
+  $('#auto-assign-strategy').value = 'received';
   $('#auto-assign-sub').textContent = `${label} · ${tasks.length} tarefa(s) sem responsável`;
   $('#auto-assign-count').innerHTML = `<strong>Quem participa da distribuição?</strong>`;
   const approved = [...state.users.values()].filter(u => u.status === 'aprovado' && (u.role || 'servidor') !== 'assessor')
     .sort((a, b) => Number(userAutoConfig(b).recebe) - Number(userAutoConfig(a).recebe)
-      || userWorkload(a.id).open - userWorkload(b.id).open || a.name.localeCompare(b.name, 'pt-BR'));
+      || userWorkload(a.id).received - userWorkload(b.id).received || a.name.localeCompare(b.name, 'pt-BR'));
   $('#auto-assign-users').innerHTML = approved.map(u => {
     const cfg = userAutoConfig(u);
     const w = userWorkload(u.id);
     return `<label class="auto-assign-row" data-uid="${esc(u.id)}">
       <input type="checkbox" value="${esc(u.id)}" data-role="${esc(u.role || 'servidor')}" data-default="${cfg.recebe ? '1' : '0'}" ${cfg.recebe ? 'checked' : ''}>
-      <span class="auto-assign-name"><strong>${esc(u.name)}${u.id === state.uid ? ' (você)' : ''} ${userTagMarkup(u.id)}</strong><small>${roleNome(u.role)} · ${esc(userAutoSummary(u))} · ${w.total} no plantão</small></span>
-      <span class="auto-assign-load">${w.open} em aberto</span>
+      <span class="auto-assign-name"><strong>${esc(u.name)}${u.id === state.uid ? ' (você)' : ''} ${userTagMarkup(u.id)}</strong><small>${roleNome(u.role)} · ${esc(userAutoSummary(u))} · ${w.received} demandas recebidas</small></span>
+      <span class="auto-assign-load">${w.received} recebidas</span>
     </label>`;
   }).join('') || '<div class="empty-list"><div><strong>Nenhum servidor aprovado</strong></div></div>';
   updateAutoAssignPreview();
@@ -2617,7 +2658,7 @@ async function executeAutoAssign() {
   if (!state.autoAssignScope) return 0;
   const tasks = state.autoAssignScope.taskIds.map(id => state.tasks.get(id)).filter(t => t && t.status === 'pendente' && !t.assigneeId);
   const selectedIds = [...document.querySelectorAll('#auto-assign-users input[type="checkbox"]:checked')].map(el => el.value);
-  const { assignments } = planEquitableDistribution(tasks, selectedIds);
+  const { assignments } = planEquitableDistribution(tasks, selectedIds, $('#auto-assign-strategy').value);
   if (!assignments.length) return 0;
   const at = Timestamp.now();
   const CHUNK = 100;
@@ -2736,14 +2777,18 @@ function refreshTaskAssignees() {
       || a.name.localeCompare(b.name, 'pt-BR'));
   const autoUser = pickEquitableUser({ origem, painel, chatId: chatId || null, members: [], nucleo: fila });
   const autoOpt = autoUser
-    ? `<option value="__auto__">⚡ Automático — menor carga (${esc(autoUser.name)} · ${userWorkload(autoUser.id).open} em aberto)</option>`
+    ? `<option value="__auto__">⚡ Automático — menos demandas recebidas (${esc(autoUser.name)} · ${userWorkload(autoUser.id).received} no histórico)</option>`
+    : '';
+  const currentAutoUser = pickEquitableUser({ origem, painel, chatId: chatId || null, members: [], nucleo: fila }, 'current');
+  const currentAutoOpt = currentAutoUser
+    ? `<option value="__auto_current__">⚖ Automático — menor carga atual (${esc(currentAutoUser.name)} · ${userWorkload(currentAutoUser.id).open} em aberto)</option>`
     : '';
   const anyLabel = painel === 'assessores'
     ? (fila === 'triagem'
       ? 'Qualquer assessor (selecione a regional p/ listar)'
       : (people.length ? 'Qualquer assessor desta regional' : 'Qualquer assessor (nenhum vinculado a esta regional)'))
     : 'Qualquer pessoa do plantão';
-  select.innerHTML = `<option value="">${anyLabel}</option>${autoOpt}`
+  select.innerHTML = `<option value="">${anyLabel}</option>${autoOpt}${currentAutoOpt}`
     + people.map(u => `<option value="${esc(u.id)}">${esc(userOptionLabel(u))}</option>`).join('');
   if (prev && [...select.options].some(o => o.value === prev)) select.value = prev;
 }
@@ -2790,6 +2835,64 @@ function fillTransferComarcas(fila, selected = '') {
   }
   el.disabled = false;
   el.innerHTML = '<option value="">Opcional…</option>' + comarcasDaFila(fila).map(c => `<option ${c === selected ? 'selected' : ''}>${esc(c)}</option>`).join('');
+}
+
+function fillRegionComarcas(fila, selected = '') {
+  const el = $('#region-comarca');
+  if (!FILA_IDS.includes(fila)) {
+    el.disabled = true;
+    el.innerHTML = '<option value="">Sem comarca</option>';
+    return;
+  }
+  el.disabled = false;
+  el.innerHTML = '<option value="">Opcional…</option>' + comarcasDaFila(fila).map(c => `<option ${c === selected ? 'selected' : ''}>${esc(c)}</option>`).join('');
+}
+
+function openRegionDialog(taskId) {
+  const task = state.tasks.get(taskId);
+  if (!canChangeTaskRegion(task)) return;
+  state.dialogTask = taskId;
+  $('#region-sub').textContent = `${task.tipo}${task.processo ? ` · Proc. ${task.processo}` : ''}`;
+  const fila = taskNucleo(task);
+  $('#region-fila').innerHTML = `<option value="triagem" ${fila === 'triagem' ? 'selected' : ''}>Sem regional (triagem)</option>`
+    + FILA_IDS.map(id => `<option value="${id}" ${id === fila ? 'selected' : ''}>${filaNome(id)} · Núcleo ${id.split('.')[0]}</option>`).join('');
+  fillRegionComarcas(fila, task.comarca || '');
+  $('#region-dialog').showModal();
+}
+
+async function submitRegionChange(form) {
+  const task = state.tasks.get(state.dialogTask);
+  if (!canChangeTaskRegion(task)) return false;
+  const { fila, comarca } = Object.fromEntries(new FormData(form));
+  const nextFila = FILA_IDS.includes(fila) || fila === 'triagem' ? fila : 'triagem';
+  const nextComarca = nextFila === 'triagem' ? '' : (comarca || '').trim();
+  if (nextFila === taskNucleo(task) && nextComarca === (task.comarca || '')) {
+    toast('Nenhuma alteração feita');
+    return 'noop';
+  }
+  const at = Timestamp.now();
+  const entry = {
+    uid: state.uid, name: state.me.name, action: 'regional', at,
+    para: nextFila, ...(nextComarca ? { comarca: nextComarca } : {})
+  };
+  const update = {
+    nucleo: nextFila, comarca: nextComarca,
+    ...(filaPeriodo(nextFila) ? { periodo: filaPeriodo(nextFila) } : {}),
+    history: arrayUnion(entry), updatedAt: serverTimestamp()
+  };
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'tasks', task.id), update);
+  if (canPostToTaskChat(task)) {
+    const proc = task.processo ? ` · Proc. ${task.processo}` : '';
+    const destination = `${filaNome(nextFila)}${nextComarca ? ` · ${nextComarca}` : ''}`;
+    await sendMessage(task.chatId, {
+      kind: 'system', taskId: task.id, action: 'regional',
+      text: `${state.me.name} alterou a regional de “${task.tipo}”${proc} para ${destination}`
+    }, batch);
+  } else {
+    await batch.commit();
+  }
+  return `Regional alterada para ${filaNome(nextFila)}${nextComarca ? ` · ${nextComarca}` : ''}`;
 }
 
 // Quem envia à Assessoria define a regional; na devolução, só gerência/subgerência pode trocá-la.
@@ -3240,6 +3343,7 @@ document.addEventListener('click', async event => {
     else if (act !== 'cancelar' || confirm('Cancelar esta solicitação?')) taskAction(taskId, act);
   }
   if (action === 'classificar') openClassifyDialog(t.dataset.taskId);
+  if (action === 'change-region') openRegionDialog(t.dataset.taskId);
   if (action === 'designar') openAssignDialog(t.dataset.taskId);
   if (action === 'goto-task' || action === 'focus-task') {
     const task = state.tasks.get(t.dataset.taskId);
@@ -3290,6 +3394,13 @@ document.addEventListener('submit', async event => {
       const msg = await submitTransfer(form);
       if (msg) { $('#transfer-dialog').close(); toast(msg); }
     } catch (e) { fail(e, state.transferMode === 'despachar' ? 'despachar a demanda' : 'encaminhar para assessores'); }
+  }
+  if (form.id === 'region-form') {
+    event.preventDefault();
+    try {
+      const msg = await submitRegionChange(form);
+      if (msg) { $('#region-dialog').close(); if (msg !== 'noop') toast(msg); }
+    } catch (e) { fail(e, 'alterar a regional'); }
   }
   if (form.id === 'edit-task-form') {
     event.preventDefault();
@@ -3402,6 +3513,7 @@ document.addEventListener('change', event => {
     refreshTaskAssignees();
   }
   if (el.id === 'transfer-fila') fillTransferComarcas(el.value);
+  if (el.id === 'region-fila') fillRegionComarcas(el.value);
   if (el.id === 'edit-task-fila') fillEditTaskComarcas(el.value);
   if (el.id === 'origin-filter') { state.originFilter = el.value; renderMain(); }
   if (el.id === 'agrupador-filter') { state.agrupadorFilter = el.value; renderMain(); }
@@ -3429,7 +3541,7 @@ document.addEventListener('change', event => {
     const importButton = el.closest('.review-email-actions')?.querySelector('[data-action="import-review-email"]');
     if (importButton) importButton.disabled = false;
   }
-  if (el.closest('#auto-assign-users')) updateAutoAssignPreview();
+  if (el.closest('#auto-assign-users') || el.id === 'auto-assign-strategy') updateAutoAssignPreview();
   if (el.dataset.change === 'auto-recebe') {
     updateDoc(doc(db, 'users', el.dataset.uid), { autoRecebe: el.checked })
       .then(() => toast(el.checked ? 'Recebimento automático ativado' : 'Recebimento automático pausado'))
