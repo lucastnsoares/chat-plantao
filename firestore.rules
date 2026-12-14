@@ -44,16 +44,45 @@ service cloud.firestore {
             ? (request.resource.data.role == 'gerencia' && request.resource.data.status == 'aprovado')
             : (request.resource.data.role == 'servidor' && request.resource.data.status == 'pendente'));
 
-      // Próprio usuário: nome/foto/lastRead. Gerência: cargo/status de outros e o marcador do Gmail de todos.
+      function validAutoConfig() {
+        return (!changed().hasAny(['autoRecebe']) || request.resource.data.autoRecebe is bool)
+          && (!changed().hasAny(['autoRegionais'])
+              || (request.resource.data.autoRegionais is list
+                  && request.resource.data.autoRegionais.size() <= 17))
+          && (!changed().hasAny(['autoOrigens'])
+              || request.resource.data.autoOrigens in ['todas', 'email', 'chat', 'painel'])
+          && (!changed().hasAny(['autoLimite'])
+              || request.resource.data.autoLimite == null
+              || (request.resource.data.autoLimite is int
+                  && request.resource.data.autoLimite >= 1
+                  && request.resource.data.autoLimite <= 999))
+          && (!changed().hasAny(['etiqueta'])
+              || (request.resource.data.etiqueta is string
+                  && request.resource.data.etiqueta.size() <= 80));
+      }
+
+      function validAssessorRegionais() {
+        return !changed().hasAny(['assessorRegionais'])
+          || (request.resource.data.assessorRegionais is list
+              && request.resource.data.assessorRegionais.size() <= 16);
+      }
+
+      // Próprio usuário: nome/foto/lastRead. Gerência: cargo/status/regiões de assessor de outros e marcador/regiões de todos.
+      // Gerência e subgerência: regras de distribuição automática e etiqueta de identificação de qualquer usuário.
       allow update: if (signedIn() && uid == request.auth.uid
             && changed().hasOnly(['name', 'photo', 'lastRead']))
-        || (isGerencia() && changed().hasOnly(['marcador'])
-            && request.resource.data.marcador is string && request.resource.data.marcador.size() <= 60)
+        || (isGerencia() && changed().hasOnly(['marcador', 'assessorRegionais'])
+            && (!changed().hasAny(['marcador']) || (request.resource.data.marcador is string && request.resource.data.marcador.size() <= 60))
+            && validAssessorRegionais())
+        || (canClassify() && changed().hasOnly(['autoRecebe', 'autoRegionais', 'autoOrigens', 'autoLimite', 'etiqueta'])
+            && validAutoConfig())
         || (isGerencia() && uid != request.auth.uid
-            && changed().hasOnly(['role', 'status', 'marcador'])
-            && request.resource.data.role in ['servidor', 'subgerencia', 'gerencia']
+            && changed().hasOnly(['role', 'status', 'marcador', 'etiqueta', 'assessorRegionais'])
+            && request.resource.data.role in ['servidor', 'assessor', 'subgerencia', 'gerencia']
             && request.resource.data.status in ['pendente', 'aprovado', 'recusado']
-            && (!changed().hasAny(['marcador']) || request.resource.data.marcador.size() <= 60));
+            && (!changed().hasAny(['marcador']) || request.resource.data.marcador.size() <= 60)
+            && (!changed().hasAny(['etiqueta']) || (request.resource.data.etiqueta is string && request.resource.data.etiqueta.size() <= 80))
+            && validAssessorRegionais());
 
       allow delete: if false;
     }
@@ -85,43 +114,136 @@ service cloud.firestore {
       }
     }
 
-    // Solicitações do chat e pedidos vindos do e-mail (origem 'email', criados só pela Cloud Function).
+    // Solicitações do chat, demandas de painel (servidores/assessores) e pedidos vindos do e-mail (origem 'email', criados só pela Cloud Function).
     match /tasks/{taskId} {
       function canSee(data) {
-        return approved() && (data.get('origem', '') == 'email'
-          || data.chatId == 'geral' || request.auth.uid in data.members);
+        return approved();
+      }
+
+      function validTaskFields(req, diff) {
+        return (!diff.hasAny(['processo']) || (req.processo is string && req.processo.size() > 0 && req.processo.size() <= 40))
+          && (!diff.hasAny(['tipo']) || (req.tipo is string && req.tipo.size() > 0 && req.tipo.size() <= 120))
+          && (!diff.hasAny(['descricao']) || (req.descricao is string && req.descricao.size() <= 2000))
+          && (!diff.hasAny(['prioridade']) || req.prioridade in ['normal', 'urgente'])
+          && (!diff.hasAny(['agrupador']) || req.agrupador == null || (req.agrupador is string && req.agrupador.size() <= 80))
+          && (!diff.hasAny(['nucleo', 'comarca']) || (validFila(req.nucleo) && req.comarca is string && req.comarca.size() <= 100))
+          && (!diff.hasAny(['regime']) || req.regime in ['aberto', 'fechado', null]);
+      }
+
+      function canUpdateTask() {
+        let req = request.resource.data;
+        let res = resource.data;
+        let diff = req.diff(res).affectedKeys();
+        let me = meDoc().data;
+        let boss = me.role in ['gerencia', 'subgerencia'];
+        let assRegs = me.get('assessorRegionais', []);
+        let curP = res.get('painel', 'servidores');
+        let toAss = curP == 'servidores' && req.get('painel', curP) == 'assessores'
+          && res.status in ['pendente', 'andamento']
+          && req.status == 'pendente'
+          && req.get('assigneeId', null) == null
+          && req.get('assigneeName', null) == null
+          && (boss || res.get('assigneeId', null) in [null, request.auth.uid]);
+        let toSrv = curP == 'assessores' && req.get('painel', curP) == 'servidores'
+          && res.status in ['pendente', 'andamento']
+          && req.status == 'pendente'
+          && req.get('assigneeId', null) == null
+          && req.get('assigneeName', null) == null
+          && (boss || (me.role == 'assessor' && res.get('nucleo', 'triagem') in assRegs && res.get('assigneeId', null) in [null, request.auth.uid]));
+        let canEdit = res.status in ['pendente', 'andamento']
+          && (boss
+              || (res.get('origem', '') == 'painel' && res.get('requesterId', '') == request.auth.uid && res.get('assigneeId', null) in [null, request.auth.uid])
+              || (res.get('origem', 'chat') == 'chat' && res.get('assigneeId', null) == request.auth.uid));
+
+        return (curP != 'assessores' || boss
+            || (me.role == 'assessor' && res.get('nucleo', 'triagem') in assRegs)
+            || (canEdit && !diff.hasAny(['status', 'assigneeId', 'assigneeName', 'painel', 'notes'])))
+          && (boss || res.get('assigneeId', null) in [null, request.auth.uid])
+          && diff.hasOnly(['status', 'assigneeId', 'assigneeName', 'notes', 'history', 'updatedAt', 'nucleo', 'comarca', 'regime', 'painel', 'tipo', 'agrupador', 'processo', 'descricao', 'prioridade'])
+          && validTaskFields(req, diff)
+          && (!diff.hasAny(['painel']) || toAss || toSrv)
+          && (!diff.hasAny(['processo', 'descricao']) || canEdit)
+          && (!diff.hasAny(['prioridade']) || res.status in ['pendente', 'andamento'])
+          && (!diff.hasAny(['tipo']) || canEdit || toAss || toSrv)
+          && (!diff.hasAny(['agrupador']) || canEdit || toAss || toSrv
+              || (res.status in ['pendente', 'andamento'] && res.get('agrupador', null) in [null, '']
+                  && req.agrupador is string && req.agrupador.size() > 0))
+          && (!diff.hasAny(['nucleo', 'comarca']) || boss || canEdit)
+          && (!diff.hasAny(['assigneeId', 'assigneeName'])
+              || toAss || toSrv
+              || (res.get('assigneeId', null) in [null, request.auth.uid]
+                  && req.get('assigneeId', null) == request.auth.uid
+                  && req.status == 'andamento')
+              || (boss
+                  && res.status in ['pendente', 'andamento']
+                  && req.status == 'pendente'
+                  && (req.get('assigneeId', null) == null
+                      ? req.get('assigneeName', null) == null
+                      : (req.assigneeId is string
+                         && req.assigneeId.size() > 0
+                         && req.assigneeId.size() <= 128
+                         && req.get('assigneeName', null) is string
+                         && req.assigneeName.size() > 0
+                         && req.assigneeName.size() <= 120
+                         && (res.get('origem', '') in ['email', 'painel']
+                             || res.chatId == 'geral'
+                             || req.assigneeId in res.members)))))
+          && (req.status != 'andamento' || res.status == 'andamento'
+              || req.get('assigneeId', null) == request.auth.uid)
+          && (req.status != 'concluida' || res.status == 'concluida'
+              || (me.role != 'assessor' && res.status == 'andamento' && res.assigneeId == request.auth.uid))
+          && req.status in ['pendente', 'andamento', 'concluida', 'cancelada']
+          && req.notes.size() >= res.notes.size()
+          && req.history.size() > res.history.size()
+          && req.updatedAt == request.time;
       }
 
       allow read: if canSee(resource.data);
 
-      allow create: if canChat(request.resource.data.chatId)
-        && !('origem' in request.resource.data)
+      allow create: if (
+          (canChat(request.resource.data.chatId)
+            && (!('origem' in request.resource.data) || request.resource.data.origem == 'chat')
+            && request.resource.data.members == (request.resource.data.chatId == 'geral'
+                  ? [] : request.resource.data.chatId.split('_')))
+          || (approved()
+            && request.resource.data.get('origem', '') == 'painel'
+            && request.resource.data.chatId == null
+            && request.resource.data.members == [])
+        )
+        && (!('painel' in request.resource.data) || request.resource.data.painel in ['servidores', 'assessores'])
+        && (!('nucleo' in request.resource.data) || validFila(request.resource.data.nucleo))
+        && (!('comarca' in request.resource.data)
+            || (request.resource.data.comarca is string && request.resource.data.comarca.size() <= 100))
+        && (!('agrupador' in request.resource.data)
+            || request.resource.data.agrupador == null
+            || (request.resource.data.agrupador is string && request.resource.data.agrupador.size() <= 80))
         && request.resource.data.requesterId == request.auth.uid
         && request.resource.data.status == 'pendente'
         && request.resource.data.createdAt == request.time
         && request.resource.data.processo is string && request.resource.data.processo.size() > 0
         && request.resource.data.processo.size() <= 40
-        && request.resource.data.descricao is string && request.resource.data.descricao.size() <= 2000
-        && request.resource.data.members == (request.resource.data.chatId == 'geral'
-              ? [] : request.resource.data.chatId.split('_'));
+        && request.resource.data.descricao is string && request.resource.data.descricao.size() <= 2000;
 
-      // Pedido original (processo, tipo, descrição, solicitante, conversa) é imutável.
-      // Só gerência/subgerência classifica (regional + comarca); o regime qualquer um informa ao abrir no SEEU.
-      // Só conclui quem assumiu o pedido (status em andamento).
-      allow update: if canSee(resource.data)
-        && changed().hasOnly(['status', 'assigneeId', 'assigneeName', 'notes', 'history', 'updatedAt', 'nucleo', 'comarca', 'regime'])
-        && (!changed().hasAny(['nucleo', 'comarca'])
-            || (canClassify() && validFila(request.resource.data.nucleo)
-                && request.resource.data.comarca is string && request.resource.data.comarca.size() <= 100))
-        && (!changed().hasAny(['regime']) || request.resource.data.regime in ['aberto', 'fechado', null])
-        && (request.resource.data.status != 'concluida' || resource.data.status == 'concluida'
-            || (resource.data.status == 'andamento' && resource.data.assigneeId == request.auth.uid))
-        && request.resource.data.status in ['pendente', 'andamento', 'concluida', 'cancelada']
-        && request.resource.data.notes.size() >= resource.data.notes.size()
-        && request.resource.data.history.size() > resource.data.history.size()
-        && request.resource.data.updatedAt == request.time;
+      // Pedido original (processo, descrição, solicitante, conversa) é imutável; o tipo de ação só pode ser atualizado ao encaminhar/despachar entre painéis.
+      // Só gerência/subgerência classifica (regional + comarca) e designa/reatribui tarefas para outros usuários.
+      // Servidores podem encaminhar tarefas abertas para Assessores; Assessores (e gerência/subgerência) despacham e devolvem para a regional em Servidores.
+      // O regime qualquer um informa ao abrir no SEEU.
+      // Só assume quem recebeu a tarefa (ou qualquer aprovado se sem responsável); só conclui quem assumiu.
+      allow update: if canSee(resource.data) && canUpdateTask();
 
       allow delete: if false;
+    }
+
+    // Agrupadores cadastrados pela gerência para organizar demandas entre servidores e assessores.
+    match /agrupadores/{agrupadorId} {
+      allow read: if approved();
+      allow create, update: if isGerencia()
+        && request.resource.data.keys().hasOnly(['nome', 'ativo', 'createdAt', 'createdBy'])
+        && request.resource.data.nome is string
+        && request.resource.data.nome.size() > 0
+        && request.resource.data.nome.size() <= 80
+        && request.resource.data.ativo is bool;
+      allow delete: if isGerencia();
     }
   }
 }

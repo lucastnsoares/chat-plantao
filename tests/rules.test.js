@@ -87,9 +87,21 @@ test('conversa direta: só participantes leem e escrevem', async () => {
   await assertSucceeds(getDocs(query(collection(as('carol'), 'chats'), where('members', 'array-contains', 'carol'))));
 });
 
-test('solicitação: pedido original imutável, status e observações editáveis por participantes', async () => {
+test('solicitação: visível para aprovados no painel, mas só atribuído (ou gerência) edita e movimenta', async () => {
   const t = db => doc(db, 'tasks/t1');
   const at = Timestamp.now();
+  // Carol (não atribuída) pode visualizar no painel, mas não pode editar nem movimentar
+  await assertSucceeds(getDoc(t(as('carol'))));
+  await assertFails(updateDoc(t(as('carol')), { status: 'cancelada', history: arrayUnion({ uid: 'carol', action: 'cancelar', at }), updatedAt: serverTimestamp() }));
+  await assertFails(updateDoc(t(as('carol')), { prioridade: 'urgente', history: arrayUnion({ uid: 'carol', action: 'prioridade', at }), updatedAt: serverTimestamp() }));
+  await assertFails(updateDoc(t(as('carol')), { processo: '999', history: arrayUnion({ uid: 'carol', action: 'editar', at }), updatedAt: serverTimestamp() }));
+  // Alice (quem enviou, mas atribuída a bob) também não edita nem movimenta
+  await assertFails(updateDoc(t(as('alice')), { processo: '999', history: arrayUnion({ uid: 'alice', action: 'editar', at }), updatedAt: serverTimestamp() }));
+  await assertFails(updateDoc(t(as('alice')), { prioridade: 'urgente', history: arrayUnion({ uid: 'alice', action: 'prioridade', at }), updatedAt: serverTimestamp() }));
+  // Bob (a quem está atribuída) pode editar enquanto aberta e movimentar
+  await assertSucceeds(updateDoc(t(as('bob')), {
+    processo: '123-editado', descricao: 'Atualizado pelo responsável', history: arrayUnion({ uid: 'bob', action: 'editar', at }), updatedAt: serverTimestamp()
+  }));
   const concluir = () => updateDoc(t(as('bob')), {
     status: 'concluida', history: arrayUnion({ uid: 'bob', action: 'concluir', at }),
     notes: arrayUnion({ uid: 'bob', text: 'feito', at }), updatedAt: serverTimestamp()
@@ -101,8 +113,6 @@ test('solicitação: pedido original imutável, status e observações editávei
   await assertSucceeds(concluir());
   await assertFails(updateDoc(t(as('bob')), { processo: '999', history: arrayUnion({ uid: 'bob', action: 'x', at: Timestamp.now() }), updatedAt: serverTimestamp() }));
   await assertFails(updateDoc(t(as('bob')), { status: 'pendente', updatedAt: serverTimestamp() })); // sem histórico
-  await assertFails(updateDoc(t(as('carol')), { status: 'cancelada', history: arrayUnion({ uid: 'carol', action: 'cancelar', at }), updatedAt: serverTimestamp() }));
-  await assertFails(getDoc(t(as('carol'))));
   await assertSucceeds(getDocs(query(collection(as('bob'), 'tasks'), where('members', 'array-contains', 'bob'))));
   await assertSucceeds(getDocs(query(collection(as('carol'), 'tasks'), where('chatId', '==', 'geral'))));
 });
@@ -166,4 +176,403 @@ test('pedido por e-mail: aprovados veem e pegam; só gerência/subgerência clas
   }));
   const st = uid => env.authenticatedContext(uid, { email: `${uid}@x.com` }).storage();
   await assertFails(uploadString(ref(st('carol'), 'pedidos/email_1/a.txt'), 'x'));
+});
+
+test('designação de tarefas: só gerência/subgerência designa, reatribui ou devolve para a fila (mantendo pendente)', async () => {
+  await env.withSecurityRulesDisabled(async ctx => {
+    const db = ctx.firestore();
+    await setDoc(doc(db, 'tasks/email_2'), {
+      origem: 'email', chatId: null, members: [], nucleo: 'I.1', processo: '0001', tipo: 'Pedido', status: 'pendente',
+      requesterId: null, assigneeId: null, assigneeName: null, notes: [],
+      history: [{ uid: 'email', action: 'recebido' }], createdAt: Timestamp.now(), updatedAt: Timestamp.now()
+    });
+    await setDoc(doc(db, 'tasks/geral_1'), {
+      chatId: 'geral', members: [], processo: '0002', tipo: 'Ofício', descricao: '', prioridade: 'normal',
+      requesterId: 'alice', requesterName: 'alice', assigneeId: null, assigneeName: null, status: 'pendente',
+      notes: [], history: [{ uid: 'alice', action: 'criou' }], createdAt: Timestamp.now(), updatedAt: Timestamp.now()
+    });
+  });
+
+  const h = uid => arrayUnion({ uid, action: 'designar', at: Timestamp.now() });
+  const emailRef = db => doc(db, 'tasks/email_2');
+  const geralRef = db => doc(db, 'tasks/geral_1');
+  const dmRef = db => doc(db, 'tasks/t1');
+
+  // Servidor comum não pode designar para outra pessoa
+  await assertFails(updateDoc(emailRef(as('carol')), {
+    assigneeId: 'alice', assigneeName: 'alice', status: 'pendente', history: h('carol'), updatedAt: serverTimestamp()
+  }));
+  await assertFails(updateDoc(geralRef(as('carol')), {
+    assigneeId: 'alice', assigneeName: 'alice', status: 'pendente', history: h('carol'), updatedAt: serverTimestamp()
+  }));
+
+  // Gerência designa mantendo status pendente (não pode pular direto para andamento de outro usuário)
+  await assertFails(updateDoc(emailRef(as('boss')), {
+    assigneeId: 'alice', assigneeName: 'alice', status: 'andamento', history: h('boss'), updatedAt: serverTimestamp()
+  }));
+  await assertSucceeds(updateDoc(emailRef(as('boss')), {
+    assigneeId: 'alice', assigneeName: 'alice', status: 'pendente', history: h('boss'), updatedAt: serverTimestamp()
+  }));
+
+  // Outro servidor não pode assumir tarefa já designada para alice
+  await assertFails(updateDoc(emailRef(as('carol')), {
+    assigneeId: 'carol', assigneeName: 'carol', status: 'andamento', history: h('carol'), updatedAt: serverTimestamp()
+  }));
+  await assertFails(updateDoc(emailRef(as('carol')), {
+    status: 'andamento', history: h('carol'), updatedAt: serverTimestamp()
+  }));
+
+  // Alice precisa assumir antes de concluir
+  await assertFails(updateDoc(emailRef(as('alice')), {
+    status: 'concluida', history: h('alice'), updatedAt: serverTimestamp()
+  }));
+  await assertSucceeds(updateDoc(emailRef(as('alice')), {
+    status: 'andamento', assigneeId: 'alice', assigneeName: 'alice', history: h('alice'), updatedAt: serverTimestamp()
+  }));
+
+  // Subgerência pode reatribuir tarefa em andamento (volta a pendente) e devolver para a fila
+  await env.withSecurityRulesDisabled(ctx => updateDoc(doc(ctx.firestore(), 'users/bob'), { role: 'subgerencia' }));
+  await assertSucceeds(updateDoc(emailRef(as('bob')), {
+    assigneeId: 'carol', assigneeName: 'carol', status: 'pendente', history: h('bob'), updatedAt: serverTimestamp()
+  }));
+  await assertSucceeds(updateDoc(emailRef(as('bob')), {
+    assigneeId: null, assigneeName: null, status: 'pendente', history: h('bob'), updatedAt: serverTimestamp()
+  }));
+
+  // Tarefa concluída não pode ser designada sem reabrir
+  await assertSucceeds(updateDoc(emailRef(as('carol')), {
+    assigneeId: 'carol', assigneeName: 'carol', status: 'andamento', history: h('carol'), updatedAt: serverTimestamp()
+  }));
+  await assertSucceeds(updateDoc(emailRef(as('carol')), {
+    status: 'concluida', history: h('carol'), updatedAt: serverTimestamp()
+  }));
+  await assertFails(updateDoc(emailRef(as('boss')), {
+    assigneeId: 'alice', assigneeName: 'alice', status: 'pendente', history: h('boss'), updatedAt: serverTimestamp()
+  }));
+
+  // Solicitação do chat geral e de conversa direta
+  await assertSucceeds(updateDoc(geralRef(as('boss')), {
+    assigneeId: 'alice', assigneeName: 'alice', status: 'pendente', history: h('boss'), updatedAt: serverTimestamp()
+  }));
+  // Em conversa direta (alice_bob), bob (subgerencia) pode designar para alice ou devolver, mas não para carol (fora da conversa)
+  await assertSucceeds(updateDoc(dmRef(as('bob')), {
+    assigneeId: 'alice', assigneeName: 'alice', status: 'pendente', history: h('bob'), updatedAt: serverTimestamp()
+  }));
+  await assertFails(updateDoc(dmRef(as('bob')), {
+    assigneeId: 'carol', assigneeName: 'carol', status: 'pendente', history: h('bob'), updatedAt: serverTimestamp()
+  }));
+  await assertSucceeds(updateDoc(dmRef(as('bob')), {
+    assigneeId: null, assigneeName: null, status: 'pendente', history: h('bob'), updatedAt: serverTimestamp()
+  }));
+});
+
+test('solicitação do chat pode nascer com origem chat, regional e comarca, e ser classificada pela gerência', async () => {
+  const base = {
+    chatId: 'geral', members: [], processo: '0003', tipo: 'Ofício', descricao: '', prioridade: 'normal',
+    requesterId: 'alice', requesterName: 'alice', assigneeId: null, assigneeName: null,
+    status: 'pendente', notes: [], history: [{ uid: 'alice', action: 'criou' }],
+    createdAt: serverTimestamp(), updatedAt: serverTimestamp()
+  };
+  await assertSucceeds(setDoc(doc(as('alice'), 'tasks/c1'), { ...base, origem: 'chat', nucleo: 'V.1', comarca: 'Araxá' }));
+  await assertSucceeds(setDoc(doc(as('alice'), 'tasks/c2'), { ...base, origem: 'chat', nucleo: 'triagem', comarca: '' }));
+  await assertFails(setDoc(doc(as('alice'), 'tasks/c3'), { ...base, origem: 'email', nucleo: 'V.1', comarca: 'Araxá' }));
+  await assertFails(setDoc(doc(as('alice'), 'tasks/c4'), { ...base, origem: 'chat', nucleo: 'invalida', comarca: '' }));
+
+  const h = uid => arrayUnion({ uid, action: 'mover', at: Timestamp.now() });
+  await assertFails(updateDoc(doc(as('carol'), 'tasks/c2'), {
+    nucleo: 'I.1', comarca: 'Divinópolis', history: h('carol'), updatedAt: serverTimestamp()
+  }));
+  await assertSucceeds(updateDoc(doc(as('boss'), 'tasks/c2'), {
+    nucleo: 'I.1', comarca: 'Divinópolis', regime: 'aberto', history: h('boss'), updatedAt: serverTimestamp()
+  }));
+  // Classificar regional + designar responsável no mesmo passo
+  await assertSucceeds(updateDoc(doc(as('boss'), 'tasks/c1'), {
+    nucleo: 'VIII.1', comarca: 'Belo Horizonte', regime: 'fechado',
+    assigneeId: 'carol', assigneeName: 'carol', status: 'pendente',
+    history: arrayUnion({ uid: 'boss', action: 'mover', at: Timestamp.now() }, { uid: 'boss', action: 'designar', at: Timestamp.now() }),
+    updatedAt: serverTimestamp()
+  }));
+});
+
+test('configuração de distribuição automática: só gerência/subgerência edita e valida campos', async () => {
+  // Servidor comum não pode alterar sua própria configuração nem a de outro
+  await assertFails(updateDoc(doc(as('alice'), 'users/alice'), { autoRecebe: false }));
+  await assertFails(updateDoc(doc(as('alice'), 'users/bob'), { autoRegionais: ['I.1'] }));
+
+  // Gerência configura qualquer usuário (inclusive a si mesma)
+  await assertSucceeds(updateDoc(doc(as('boss'), 'users/alice'), {
+    autoRecebe: true, autoRegionais: ['I.1', 'V.1'], autoOrigens: 'email', autoLimite: 5
+  }));
+  await assertSucceeds(updateDoc(doc(as('boss'), 'users/boss'), { autoRecebe: false, autoLimite: null }));
+
+  // Validações de tipo/intervalo
+  await assertFails(updateDoc(doc(as('boss'), 'users/alice'), { autoOrigens: 'whatsapp' }));
+  await assertFails(updateDoc(doc(as('boss'), 'users/alice'), { autoLimite: 0 }));
+  await assertFails(updateDoc(doc(as('boss'), 'users/alice'), { autoRecebe: 'sim' }));
+
+  // Subgerência também pode configurar distribuição automática, mas não pode mudar cargo
+  await env.withSecurityRulesDisabled(ctx => updateDoc(doc(ctx.firestore(), 'users/bob'), { role: 'subgerencia' }));
+  await assertSucceeds(updateDoc(doc(as('bob'), 'users/carol'), { autoRecebe: true, autoRegionais: [], autoOrigens: 'todas', autoLimite: 10 }));
+  await assertFails(updateDoc(doc(as('bob'), 'users/carol'), { role: 'gerencia', autoRecebe: true }));
+
+  // Etiquetas de identificação: gerência e subgerência definem (até 80 caracteres); servidor comum não
+  await assertFails(updateDoc(doc(as('alice'), 'users/alice'), { etiqueta: 'Servidor Plantonista' }));
+  await assertSucceeds(updateDoc(doc(as('boss'), 'users/alice'), { etiqueta: 'Assessor - Dr. Fulano - Região I' }));
+  await assertSucceeds(updateDoc(doc(as('boss'), 'users/boss'), { etiqueta: 'Coordenação Plantão' }));
+  await assertSucceeds(updateDoc(doc(as('bob'), 'users/carol'), { etiqueta: 'Servidor Plantonista' }));
+  await assertFails(updateDoc(doc(as('boss'), 'users/alice'), { etiqueta: 'x'.repeat(81) }));
+});
+
+test('painel servidores ↔ assessores: criar demanda de painel, encaminhar e despachar apenas na região do assessor', async () => {
+  // Gerência promove carol para assessor (ainda sem regional atribuída)
+  await assertSucceeds(updateDoc(doc(as('boss'), 'users/carol'), { role: 'assessor' }));
+  // Assessor e servidor NÃO podem alterar assessorRegionais
+  await assertFails(updateDoc(doc(as('carol'), 'users/carol'), { assessorRegionais: ['V.1'] }));
+  await assertFails(updateDoc(doc(as('alice'), 'users/carol'), { assessorRegionais: ['V.1'] }));
+
+  const h = (uid, action) => arrayUnion({ uid, action, at: Timestamp.now() });
+
+  // Servidor (alice) cria demanda direta no painel de Assessores (regional V.1)
+  await assertSucceeds(setDoc(doc(as('alice'), 'tasks/p1'), {
+    origem: 'painel', painel: 'assessores', chatId: null, members: [],
+    nucleo: 'V.1', comarca: 'Araxá', processo: '0001000-00.2026.8.13.0040',
+    tipo: 'Conclusão para despacho', descricao: 'Minuta pronta', prioridade: 'urgente',
+    requesterId: 'alice', requesterName: 'alice', assigneeId: null, assigneeName: null,
+    status: 'pendente', notes: [], history: [{ uid: 'alice', action: 'criou' }],
+    createdAt: serverTimestamp(), updatedAt: serverTimestamp()
+  }));
+
+  // Outra demanda no painel Assessores em regional diferente (II.1)
+  await assertSucceeds(setDoc(doc(as('alice'), 'tasks/p2'), {
+    origem: 'painel', painel: 'assessores', chatId: null, members: [],
+    nucleo: 'II.1', comarca: 'Contagem', processo: '0002000-00.2026.8.13.0079',
+    tipo: 'Conclusão urgente', descricao: 'Outra região', prioridade: 'normal',
+    requesterId: 'alice', requesterName: 'alice', assigneeId: null, assigneeName: null,
+    status: 'pendente', notes: [], history: [{ uid: 'alice', action: 'criou' }],
+    createdAt: serverTimestamp(), updatedAt: serverTimestamp()
+  }));
+
+  // Todos aprovados veem a demanda de painel
+  await assertSucceeds(getDoc(doc(as('carol'), 'tasks/p1')));
+  await assertSucceeds(getDoc(doc(as('bob'), 'tasks/p1')));
+
+  // Assessor SEM regional atribuída NÃO pode assumir nem despachar no painel Assessores
+  await assertFails(updateDoc(doc(as('carol'), 'tasks/p1'), {
+    status: 'andamento', assigneeId: 'carol', assigneeName: 'carol',
+    history: h('carol', 'assumir'), updatedAt: serverTimestamp()
+  }));
+  await assertFails(updateDoc(doc(as('carol'), 'tasks/p1'), {
+    painel: 'servidores', status: 'pendente', assigneeId: null, assigneeName: null,
+    history: h('carol', 'despachar'), updatedAt: serverTimestamp()
+  }));
+
+  // Gerência atribui regional V.1 para a assessora carol
+  await assertSucceeds(updateDoc(doc(as('boss'), 'users/carol'), { assessorRegionais: ['V.1'] }));
+
+  // Carol NÃO pode assumir nem despachar demanda de outra regional (II.1)
+  await assertFails(updateDoc(doc(as('carol'), 'tasks/p2'), {
+    status: 'andamento', assigneeId: 'carol', assigneeName: 'carol',
+    history: h('carol', 'assumir'), updatedAt: serverTimestamp()
+  }));
+  await assertFails(updateDoc(doc(as('carol'), 'tasks/p2'), {
+    painel: 'servidores', status: 'pendente', assigneeId: null, assigneeName: null,
+    history: h('carol', 'despachar'), updatedAt: serverTimestamp()
+  }));
+
+  // Servidor comum (alice) tem APENAS visualização no painel Assessores: não assume, não observa e não despacha
+  await assertFails(updateDoc(doc(as('alice'), 'tasks/p1'), {
+    status: 'andamento', assigneeId: 'alice', assigneeName: 'alice',
+    history: h('alice', 'assumir'), updatedAt: serverTimestamp()
+  }));
+  await assertFails(updateDoc(doc(as('alice'), 'tasks/p1'), {
+    notes: arrayUnion({ uid: 'alice', text: 'tentando comentar', at: Timestamp.now() }),
+    history: h('alice', 'nota'), updatedAt: serverTimestamp()
+  }));
+  await assertFails(updateDoc(doc(as('alice'), 'tasks/p1'), {
+    painel: 'servidores', status: 'pendente', assigneeId: null, assigneeName: null,
+    history: h('alice', 'despachar'), updatedAt: serverTimestamp()
+  }));
+
+  // Gerência (boss) pode tudo no painel Assessores (inclusive adicionar observação ou despachar qualquer região)
+  await assertSucceeds(updateDoc(doc(as('boss'), 'tasks/p2'), {
+    notes: arrayUnion({ uid: 'boss', text: 'priorizar', at: Timestamp.now() }),
+    history: h('boss', 'nota'), updatedAt: serverTimestamp()
+  }));
+
+  // Assessor (carol) assume demanda da SUA regional (V.1)
+  await assertSucceeds(updateDoc(doc(as('carol'), 'tasks/p1'), {
+    status: 'andamento', assigneeId: 'carol', assigneeName: 'carol',
+    history: h('carol', 'assumir'), updatedAt: serverTimestamp()
+  }));
+  // Assessor NÃO pode concluir tarefa diretamente (apenas devolver aos plantonistas)
+  await assertFails(updateDoc(doc(as('carol'), 'tasks/p1'), {
+    status: 'concluida',
+    history: h('carol', 'concluir'), updatedAt: serverTimestamp()
+  }));
+  // Não pode devolver mantendo assigneeId preenchido
+  await assertFails(updateDoc(doc(as('carol'), 'tasks/p1'), {
+    painel: 'servidores', status: 'pendente', assigneeId: 'alice', assigneeName: 'alice',
+    history: h('carol', 'despachar'), updatedAt: serverTimestamp()
+  }));
+  // Assessor NÃO pode alterar regional nem comarca ao despachar
+  await assertFails(updateDoc(doc(as('carol'), 'tasks/p1'), {
+    painel: 'servidores', status: 'pendente', assigneeId: null, assigneeName: null,
+    nucleo: 'II.1', comarca: 'Contagem',
+    history: h('carol', 'despachar'), updatedAt: serverTimestamp()
+  }));
+  await assertFails(updateDoc(doc(as('carol'), 'tasks/p1'), {
+    painel: 'servidores', status: 'pendente', assigneeId: null, assigneeName: null,
+    comarca: 'Uberaba',
+    history: h('carol', 'despachar'), updatedAt: serverTimestamp()
+  }));
+  // Despacho válido na sua regional (mantém regional/comarca intactas e pode atualizar o tipo de ação para os servidores)
+  await assertSucceeds(updateDoc(doc(as('carol'), 'tasks/p1'), {
+    painel: 'servidores', status: 'pendente', assigneeId: null, assigneeName: null,
+    tipo: 'Expedir alvará de soltura',
+    notes: arrayUnion({ uid: 'carol', text: 'Alvará deferido', at: Timestamp.now() }),
+    history: h('carol', 'despachar'), updatedAt: serverTimestamp()
+  }));
+
+  // Servidor (bob) assume a tarefa despachada; NÃO pode alterar o tipo de ação fora do encaminhamento/despacho
+  await assertFails(updateDoc(doc(as('bob'), 'tasks/p1'), {
+    status: 'andamento', assigneeId: 'bob', assigneeName: 'bob',
+    tipo: 'Outro tipo sem encaminhar',
+    history: h('bob', 'assumir'), updatedAt: serverTimestamp()
+  }));
+  await assertSucceeds(updateDoc(doc(as('bob'), 'tasks/p1'), {
+    status: 'andamento', assigneeId: 'bob', assigneeName: 'bob',
+    history: h('bob', 'assumir'), updatedAt: serverTimestamp()
+  }));
+  // Outro servidor (alice) não pode encaminhar tarefa que está em andamento com bob
+  await assertFails(updateDoc(doc(as('alice'), 'tasks/p1'), {
+    painel: 'assessores', status: 'pendente', assigneeId: null, assigneeName: null,
+    history: h('alice', 'encaminhar'), updatedAt: serverTimestamp()
+  }));
+  // Não pode encaminhar com tipo vazio
+  await assertFails(updateDoc(doc(as('bob'), 'tasks/p1'), {
+    painel: 'assessores', status: 'pendente', assigneeId: null, assigneeName: null,
+    tipo: '',
+    history: h('bob', 'encaminhar'), updatedAt: serverTimestamp()
+  }));
+  // Bob encaminha para Assessores alterando o tipo de ação (volta pendente e sem responsável no painel Assessores)
+  await assertSucceeds(updateDoc(doc(as('bob'), 'tasks/p1'), {
+    painel: 'assessores', status: 'pendente', assigneeId: null, assigneeName: null,
+    tipo: 'Minutar decisão',
+    history: h('bob', 'encaminhar'), updatedAt: serverTimestamp()
+  }));
+});
+
+test('agrupadores: só gerência cadastra/edita; servidores e assessores selecionam/alteram ao encaminhar e despachar', async () => {
+  await assertSucceeds(updateDoc(doc(as('boss'), 'users/carol'), { role: 'assessor', assessorRegionais: ['I.1'] }));
+
+  // Servidor e assessor NÃO podem criar agrupador; gerência pode
+  await assertFails(setDoc(doc(as('alice'), 'agrupadores/a1'), {
+    nome: 'Alvará', ativo: true, createdAt: serverTimestamp(), createdBy: 'alice'
+  }));
+  await assertFails(setDoc(doc(as('carol'), 'agrupadores/a1'), {
+    nome: 'Alvará', ativo: true, createdAt: serverTimestamp(), createdBy: 'carol'
+  }));
+  await assertSucceeds(setDoc(doc(as('boss'), 'agrupadores/a1'), {
+    nome: 'Alvará', ativo: true, createdAt: serverTimestamp(), createdBy: 'boss'
+  }));
+  // Todos aprovados podem ler agrupadores
+  await assertSucceeds(getDoc(doc(as('alice'), 'agrupadores/a1')));
+  await assertSucceeds(getDoc(doc(as('carol'), 'agrupadores/a1')));
+  // Gerência pode atualizar e excluir; servidor não
+  await assertFails(updateDoc(doc(as('alice'), 'agrupadores/a1'), { ativo: false }));
+  await assertSucceeds(updateDoc(doc(as('boss'), 'agrupadores/a1'), { nome: 'Alvará de soltura', ativo: true }));
+
+  const h = (uid, action) => arrayUnion({ uid, action, at: Timestamp.now() });
+
+  // Servidor cria demanda direta para Assessores com agrupador
+  await assertSucceeds(setDoc(doc(as('alice'), 'tasks/ag1'), {
+    origem: 'painel', painel: 'assessores', chatId: null, members: [],
+    nucleo: 'I.1', comarca: 'Belo Horizonte', processo: '0003000-00.2026.8.13.0024',
+    tipo: 'Minutar decisão', descricao: 'Urgente', prioridade: 'urgente',
+    agrupador: 'Alvará de soltura',
+    requesterId: 'alice', requesterName: 'alice', assigneeId: null, assigneeName: null,
+    status: 'pendente', notes: [], history: [{ uid: 'alice', action: 'criou' }],
+    createdAt: serverTimestamp(), updatedAt: serverTimestamp()
+  }));
+
+  // Assessor NÃO pode alterar agrupador fora do despacho (ex.: ao assumir)
+  await assertFails(updateDoc(doc(as('carol'), 'tasks/ag1'), {
+    status: 'andamento', assigneeId: 'carol', assigneeName: 'carol',
+    agrupador: 'Outro', history: h('carol', 'assumir'), updatedAt: serverTimestamp()
+  }));
+  // Assessor assume e despacha alterando o agrupador para o retorno aos servidores
+  await assertSucceeds(updateDoc(doc(as('carol'), 'tasks/ag1'), {
+    status: 'andamento', assigneeId: 'carol', assigneeName: 'carol',
+    history: h('carol', 'assumir'), updatedAt: serverTimestamp()
+  }));
+  await assertSucceeds(updateDoc(doc(as('carol'), 'tasks/ag1'), {
+    painel: 'servidores', status: 'pendente', assigneeId: null, assigneeName: null,
+    agrupador: 'Expedição urgente',
+    history: h('carol', 'despachar'), updatedAt: serverTimestamp()
+  }));
+  // Servidor encaminha novamente alterando o agrupador
+  await assertSucceeds(updateDoc(doc(as('alice'), 'tasks/ag1'), {
+    painel: 'assessores', status: 'pendente', assigneeId: null, assigneeName: null,
+    agrupador: 'Reanálise',
+    history: h('alice', 'encaminhar'), updatedAt: serverTimestamp()
+  }));
+
+  // Criador (alice) de demanda de painel pode editar processo, tipo, descrição, prioridade e agrupador mesmo em Assessores
+  await assertSucceeds(updateDoc(doc(as('alice'), 'tasks/ag1'), {
+    processo: '0003000-01.2026.8.13.0024', tipo: 'Minutar decisão urgente',
+    descricao: 'Corrigido número do processo', prioridade: 'normal', agrupador: 'Alvará de soltura',
+    history: h('alice', 'editar'), updatedAt: serverTimestamp()
+  }));
+  // Outro servidor (bob) NÃO pode editar a demanda de painel criada por alice
+  await assertFails(updateDoc(doc(as('bob'), 'tasks/ag1'), {
+    processo: '9999', history: h('bob', 'editar'), updatedAt: serverTimestamp()
+  }));
+  // Gerência (boss) pode editar qualquer demanda aberta
+  await assertSucceeds(updateDoc(doc(as('boss'), 'tasks/ag1'), {
+    descricao: 'Revisado pela gerência', prioridade: 'urgente',
+    history: h('boss', 'editar'), updatedAt: serverTimestamp()
+  }));
+
+  // Servidor (bob) pode alterar prioridade/urgência de demanda aberta no painel Servidores (inclusive e-mail)
+  await env.withSecurityRulesDisabled(async ctx => {
+    await setDoc(doc(ctx.firestore(), 'tasks/e1'), {
+      origem: 'email', nucleo: 'I.1', comarca: 'Belo Horizonte', processo: '0004000-00.2026.8.13.0024',
+      tipo: 'Alvará por e-mail', descricao: '', prioridade: 'normal',
+      requesterId: null, requesterName: 'Vara', assigneeId: null, assigneeName: null,
+      status: 'pendente', notes: [], history: [{ uid: 'sistema', action: 'recebido' }],
+      createdAt: Timestamp.now(), updatedAt: Timestamp.now()
+    });
+  });
+  await assertSucceeds(updateDoc(doc(as('bob'), 'tasks/e1'), {
+    prioridade: 'urgente',
+    history: h('bob', 'prioridade'), updatedAt: serverTimestamp()
+  }));
+  // Mas servidor comum (bob) NÃO pode alterar urgência de demanda no painel Assessores (somente visualização)
+  await assertFails(updateDoc(doc(as('bob'), 'tasks/ag1'), {
+    prioridade: 'normal',
+    history: h('bob', 'prioridade'), updatedAt: serverTimestamp()
+  }));
+
+  // Servidor pode definir assunto quando ainda não definido (sozinho ou ao assumir), mas não sobrescrever depois
+  await assertSucceeds(updateDoc(doc(as('bob'), 'tasks/e1'), {
+    agrupador: 'Alvará de soltura',
+    history: h('bob', 'assunto'), updatedAt: serverTimestamp()
+  }));
+  await assertFails(updateDoc(doc(as('bob'), 'tasks/e1'), {
+    agrupador: 'Outro assunto',
+    history: h('bob', 'assunto'), updatedAt: serverTimestamp()
+  }));
+  await env.withSecurityRulesDisabled(async ctx => {
+    await setDoc(doc(ctx.firestore(), 'tasks/e2'), {
+      origem: 'email', nucleo: 'I.1', comarca: 'Belo Horizonte', processo: '0004001-00.2026.8.13.0024',
+      tipo: 'Demanda recebida por e-mail', descricao: '', prioridade: 'normal',
+      requesterId: null, requesterName: 'Vara', assigneeId: null, assigneeName: null,
+      status: 'pendente', notes: [], history: [{ uid: 'email', action: 'recebido' }],
+      createdAt: Timestamp.now(), updatedAt: Timestamp.now()
+    });
+  });
+  await assertSucceeds(updateDoc(doc(as('bob'), 'tasks/e2'), {
+    agrupador: 'Alvará de soltura', status: 'andamento', assigneeId: 'bob', assigneeName: 'bob',
+    history: h('bob', 'assumir'), updatedAt: serverTimestamp()
+  }));
 });

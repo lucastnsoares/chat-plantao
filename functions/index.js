@@ -62,7 +62,7 @@ exports.receberEmail = onRequest(
       await ref.create({
         origem: 'email', chatId: null, members: [],
         nucleo: c.nucleo, comarca: c.comarca, classificacao: c.via, candidatos: c.candidatos,
-        processo: c.processo, tipo: assunto || '(sem assunto)', descricao: '', prioridade: 'normal',
+        processo: c.processo, tipo: 'Demanda recebida por e-mail', descricao: '', prioridade: 'normal',
         email: { de, assunto, corpo, recebidoEm: recebido, anexos, gmailId: m.id },
         requesterId: null, requesterName: de.replace(/<.*>/, '').trim() || de,
         assigneeId: null, assigneeName: null, status: 'pendente', notes: [],
