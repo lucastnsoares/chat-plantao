@@ -138,6 +138,10 @@ service cloud.firestore {
         let boss = me.role in ['gerencia', 'subgerencia'];
         let assRegs = me.get('assessorRegionais', []);
         let curP = res.get('painel', 'servidores');
+        let serverCanChangeRegion = me.role == 'servidor' && curP == 'servidores'
+          && res.status in ['pendente', 'andamento']
+          && res.get('assigneeId', null) in [null, request.auth.uid]
+          && (res.get('chatId', null) in [null, 'geral'] || request.auth.uid in res.members);
         let toAss = curP == 'servidores' && req.get('painel', curP) == 'assessores'
           && res.status in ['pendente', 'andamento']
           && req.status == 'pendente'
@@ -168,7 +172,7 @@ service cloud.firestore {
           && (!diff.hasAny(['agrupador']) || canEdit || toAss || toSrv
               || (res.status in ['pendente', 'andamento'] && res.get('agrupador', null) in [null, '']
                   && req.agrupador is string && req.agrupador.size() > 0))
-          && (!diff.hasAny(['nucleo', 'comarca']) || boss || canEdit)
+          && (!diff.hasAny(['nucleo', 'comarca']) || boss || canEdit || serverCanChangeRegion)
           && (!diff.hasAny(['assigneeId', 'assigneeName'])
               || toAss || toSrv
               || (res.get('assigneeId', null) in [null, request.auth.uid]
@@ -225,9 +229,8 @@ service cloud.firestore {
         && request.resource.data.descricao is string && request.resource.data.descricao.size() <= 2000;
 
       // Pedido original (processo, descrição, solicitante, conversa) é imutável; o tipo de ação só pode ser atualizado ao encaminhar/despachar entre painéis.
-      // Só gerência/subgerência classifica (regional + comarca) e designa/reatribui tarefas para outros usuários.
+      // Gerência/subgerência classifica e designa; servidores podem mudar regional/comarca de demandas abertas da Secretaria que não estejam atribuídas a outra pessoa.
       // Servidores podem encaminhar tarefas abertas para Assessores; Assessores (e gerência/subgerência) despacham e devolvem para a regional em Servidores.
-      // O regime qualquer um informa ao abrir no SEEU.
       // Só assume quem recebeu a tarefa (ou qualquer aprovado se sem responsável); só conclui quem assumiu.
       allow update: if canSee(resource.data) && canUpdateTask();
 

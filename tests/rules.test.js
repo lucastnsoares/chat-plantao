@@ -146,7 +146,7 @@ test('cargos e marcador: só gerência define; subgerência é aceita', async ()
   await assertFails(updateDoc(doc(as('pend'), 'users/pend'), { nucleo: 'I' }));
 });
 
-test('pedido por e-mail: aprovados veem e pegam; só gerência/subgerência classifica; ninguém cria pelo app', async () => {
+test('pedido por e-mail: servidores podem mudar regional enquanto aberto e sem responsável alheio; ninguém cria pelo app', async () => {
   await env.withSecurityRulesDisabled(ctx => setDoc(doc(ctx.firestore(), 'tasks/email_1'), {
     origem: 'email', chatId: null, members: [], nucleo: 'triagem', processo: '', tipo: 'Pedido', status: 'pendente',
     requesterId: null, notes: [], history: [{ uid: 'email', action: 'recebido' }], createdAt: Timestamp.now(), updatedAt: Timestamp.now()
@@ -155,27 +155,55 @@ test('pedido por e-mail: aprovados veem e pegam; só gerência/subgerência clas
   const h = uid => arrayUnion({ uid, action: 'x', at: Timestamp.now() });
   await assertSucceeds(getDocs(query(collection(as('carol'), 'tasks'), where('origem', '==', 'email'))));
   await assertFails(getDoc(t(as('pend'))));
+  await assertSucceeds(updateDoc(t(as('carol')), {
+    nucleo: 'V.1', comarca: 'Araxá', history: h('carol'), updatedAt: serverTimestamp()
+  }));
   const mover = (uid, nucleo, extra = {}) => updateDoc(t(as(uid)), { nucleo, comarca: 'Araxá', regime: 'aberto', history: h(uid), updatedAt: serverTimestamp(), ...extra });
-  await assertFails(mover('carol', 'V.1'));
   await assertSucceeds(mover('boss', 'V.1'));
   await assertFails(mover('boss', 'V'));
   await assertFails(mover('boss', 'V.1', { regime: 'semiaberto' }));
   await assertFails(mover('boss', 'V.2', { comarca: 123 })); // comarca precisa ser texto
   await env.withSecurityRulesDisabled(ctx => updateDoc(doc(ctx.firestore(), 'users/bob'), { role: 'subgerencia' }));
   await assertSucceeds(mover('bob', 'II.2', { comarca: 'Andradas', regime: null }));
-  // regime qualquer aprovado informa (ao abrir no SEEU); comarca não
+  // Servidores podem continuar corrigindo a regional/comarca de uma demanda aberta.
+  await assertSucceeds(updateDoc(t(as('carol')), {
+    nucleo: 'V.1', comarca: 'Araxá', history: h('carol'), updatedAt: serverTimestamp()
+  }));
+  // Regime continua podendo ser informado por qualquer aprovado.
   await assertSucceeds(updateDoc(t(as('carol')), { regime: 'fechado', history: h('carol'), updatedAt: serverTimestamp() }));
-  await assertFails(updateDoc(t(as('carol')), { comarca: 'Uberaba', history: h('carol'), updatedAt: serverTimestamp() }));
   await assertSucceeds(updateDoc(t(as('carol')), { status: 'andamento', assigneeId: 'carol', assigneeName: 'carol', history: h('carol'), updatedAt: serverTimestamp() }));
+  await assertFails(updateDoc(t(as('alice')), {
+    nucleo: 'II.2', comarca: 'Andradas', history: h('alice'), updatedAt: serverTimestamp()
+  }));
   // só quem assumiu conclui
   await assertFails(updateDoc(t(as('boss')), { status: 'concluida', history: h('boss'), updatedAt: serverTimestamp() }));
   await assertSucceeds(updateDoc(t(as('carol')), { status: 'concluida', history: h('carol'), updatedAt: serverTimestamp() }));
+  await assertFails(updateDoc(t(as('alice')), {
+    nucleo: 'II.2', comarca: 'Andradas', history: h('alice'), updatedAt: serverTimestamp()
+  }));
   await assertFails(setDoc(doc(as('carol'), 'tasks/fake'), {
     origem: 'email', chatId: 'geral', members: [], processo: '1', tipo: 'x', descricao: '', requesterId: 'carol',
     status: 'pendente', notes: [], history: [], createdAt: serverTimestamp(), updatedAt: serverTimestamp()
   }));
   const st = uid => env.authenticatedContext(uid, { email: `${uid}@x.com` }).storage();
   await assertFails(uploadString(ref(st('carol'), 'pedidos/email_1/a.txt'), 'x'));
+});
+
+test('servidor só muda regional de demanda de chat privado se for participante', async () => {
+  await env.withSecurityRulesDisabled(ctx => setDoc(doc(ctx.firestore(), 'tasks/private_region'), {
+    chatId: DM, members: ['alice', 'bob'], processo: '123', tipo: 'Pedido', descricao: '',
+    prioridade: 'normal', requesterId: 'alice', requesterName: 'alice', assigneeId: null,
+    assigneeName: null, status: 'pendente', notes: [], history: [],
+    createdAt: Timestamp.now(), updatedAt: Timestamp.now()
+  }));
+  const task = db => doc(db, 'tasks/private_region');
+  const updateRegion = (uid, nucleo) => updateDoc(task(as(uid)), {
+    nucleo, comarca: 'Araxá', history: arrayUnion({ uid, action: 'regional', at: Timestamp.now() }),
+    updatedAt: serverTimestamp()
+  });
+
+  await assertSucceeds(updateRegion('bob', 'V.1'));
+  await assertFails(updateRegion('carol', 'V.2'));
 });
 
 test('designação de tarefas: só gerência/subgerência designa, reatribui ou devolve para a fila (mantendo pendente)', async () => {
@@ -279,7 +307,7 @@ test('solicitação do chat pode nascer com origem chat, regional e comarca, e s
   await assertFails(setDoc(doc(as('alice'), 'tasks/c4'), { ...base, origem: 'chat', nucleo: 'invalida', comarca: '' }));
 
   const h = uid => arrayUnion({ uid, action: 'mover', at: Timestamp.now() });
-  await assertFails(updateDoc(doc(as('carol'), 'tasks/c2'), {
+  await assertSucceeds(updateDoc(doc(as('carol'), 'tasks/c2'), {
     nucleo: 'I.1', comarca: 'Divinópolis', history: h('carol'), updatedAt: serverTimestamp()
   }));
   await assertSucceeds(updateDoc(doc(as('boss'), 'tasks/c2'), {
@@ -392,7 +420,6 @@ test('painel servidores ↔ assessores: criar demanda de painel, encaminhar e de
     painel: 'servidores', status: 'pendente', assigneeId: null, assigneeName: null,
     history: h('alice', 'despachar'), updatedAt: serverTimestamp()
   }));
-
   // Gerência (boss) pode tudo no painel Assessores (inclusive adicionar observação ou despachar qualquer região)
   await assertSucceeds(updateDoc(doc(as('boss'), 'tasks/p2'), {
     notes: arrayUnion({ uid: 'boss', text: 'priorizar', at: Timestamp.now() }),
@@ -457,7 +484,7 @@ test('painel servidores ↔ assessores: criar demanda de painel, encaminhar e de
   // Bob encaminha para Assessores alterando o tipo de ação (volta pendente e sem responsável no painel Assessores)
   await assertSucceeds(updateDoc(doc(as('bob'), 'tasks/p1'), {
     painel: 'assessores', status: 'pendente', assigneeId: null, assigneeName: null,
-    tipo: 'Minutar decisão',
+    tipo: 'Minutar decisão', nucleo: 'II.1', comarca: 'Contagem',
     history: h('bob', 'encaminhar'), updatedAt: serverTimestamp()
   }));
 });

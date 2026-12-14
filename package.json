@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "firebase emulators:exec --only firestore,storage --project demo-chat-plantao 'node --test tests/rules.test.js'",
+    "test": "firebase emulators:exec --only firestore,storage --project demo-chat-plantao 'node --test tests/rules.test.js tests/distribution.test.js'",
     "dev": "firebase emulators:start --only auth,firestore,storage,hosting,functions --project chat-plantao-tjmg",
     "deploy": "firebase deploy"
   },
